@@ -749,5 +749,11 @@ void SkipVideo(X86Context&, uint8_t*) {
     if (background || state < 2 || state > kFilmPlaying) return;
     std::string name = ReadCString(player + kFilmName, 8);
     bool intro = name.rfind("LO_", 0) == 0 || name.rfind("02_", 0) == 0;
+#ifdef BLACK_GLES2
+    // J1 mini: the logo films are Bink FMV through the same present path being brought up; skipping
+    // them by default gets to the menu sooner and removes one variable while diagnosing black screen
+    if (pressed || intro) G<uint8_t>(player + kFilmStop) = 1;
+#else
     if (pressed || (game::Opt().skip_intros && intro)) G<uint8_t>(player + kFilmStop) = 1;
+#endif
 }
