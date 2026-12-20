@@ -556,6 +556,8 @@ private:
     bool ramp_dirty_ = false;
     bool gamma_ = false;
     uint64_t presents_ = 0;
+    uint64_t clears_ = 0, draws_ = 0, copies_ = 0, present_calls_ = 0, makecurrent_fails_ = 0;
+    std::chrono::steady_clock::time_point diag_t_ = std::chrono::steady_clock::now();
     std::atomic<uint64_t> presents_done_{0};
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
@@ -571,7 +573,12 @@ private:
 bool Gles2Backend::MakeCurrent() {
     if (!ctx_) return false;
     if (SDL_GL_GetCurrentContext() == ctx_) return true;
-    return SDL_GL_MakeCurrent(host::Window(), ctx_);
+    if (SDL_GL_MakeCurrent(host::Window(), ctx_)) return true;
+    // EGL_BAD_ACCESS here means the context is still current on another thread (Init must release it);
+    // count and say so, throttled, instead of every entry point silently returning
+    if (++makecurrent_fails_ <= 3 || makecurrent_fails_ % 600 == 0)
+        LOGE("gles2: MakeCurrent failed (%llu): %s", (unsigned long long)makecurrent_fails_, SDL_GetError());
+    return false;
 }
 
 void Gles2Backend::LogLimits() {
@@ -664,6 +671,10 @@ bool Gles2Backend::Init(uint32_t width, uint32_t height) {
     int w = 0, h = 0;
     host::WindowPixels(w, h);
     LOGI("gles2: %ux%u guest, %dx%d screen, render scale %.3f", width, height, w, h, scale_);
+    // Init runs on the title thread but every other entry point runs on the render thread, and an
+    // EGL context can be current on only one thread: leaving it current here made every render-thread
+    // MakeCurrent fail with EGL_BAD_ACCESS and the screen stayed black while the game executed (M4).
+    SDL_GL_MakeCurrent(host::Window(), nullptr);
     return true;
 }
 
@@ -1183,6 +1194,7 @@ GLenum GlTopology(const Assembled& a) {
 
 void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (!MakeCurrent()) return;
+    if (++draws_ == 1) LOGI("gles2: first Draw prim %u count %u", prim, count);
     if (DepthCopy(s)) return;
     Assembled& a = asm_;
     if (!Assemble(s, prim, start, count, indices, a)) return;
@@ -1314,6 +1326,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
                          float z, uint32_t stencil) {
     if (!MakeCurrent()) return;
+    if (++clears_ == 1) LOGI("gles2: first Clear flags %u colour %08X", flags, color);
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
     if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
@@ -1361,6 +1374,7 @@ void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
 void Gles2Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
                         uint32_t dst_points) {
     if (!MakeCurrent()) return;
+    if (++copies_ == 1) LOGI("gles2: first Copy");
     Target* src_t = FindTarget(src, false);
     if (!src_t || !src_t->drawn) {
         if (!CopySurfaceMemory(src, dst, count, src_rects, dst_points)) {
@@ -1558,7 +1572,9 @@ void Gles2Backend::ApplySettings() {
 }
 
 void Gles2Backend::Present(const Surface& front) {
+    present_calls_++;
     if (!MakeCurrent()) return;
+    if (presents_ == 0) LOGI("gles2: first Present, foreground %d", int(host::Foreground()));
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
@@ -1598,6 +1614,14 @@ void Gles2Backend::Present(const Surface& front) {
     }
     dynres::Frame();
     ApplySettings();
+    auto diag_now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(diag_now - diag_t_).count() >= 5.0) {
+        diag_t_ = diag_now;
+        LOGI("gles2: presents %llu/%llu clears %llu draws %llu copies %llu makecurrent_fails %llu fps %.1f",
+             (unsigned long long)presents_, (unsigned long long)present_calls_, (unsigned long long)clears_,
+             (unsigned long long)draws_, (unsigned long long)copies_,
+             (unsigned long long)makecurrent_fails_, fps_);
+    }
 }
 
 // the title runs at most one present ahead; there is no timeline to wait on, so wait for the
