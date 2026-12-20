@@ -371,6 +371,34 @@ set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
 set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
 set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+
+# SDK runtime/core/log.cpp: release (NDEBUG) drops Info/Warn: `if (!kVerbose && lv < Level::Error)
+# return;` -- every gles2:/d3d: LOGI/LOGW vanished on the J1 while Report/Error lines (settings dump,
+# touch skin error) reached logcat, mimicking a dead backend (M4 full-7: overlay presenting, zero
+# backend logs, setvbuf irrelevant). J1 builds keep Info and flush the file every line.
+if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
+    set(_log_cpp ${SDK}/runtime/core/log.cpp)
+    if(EXISTS ${_log_cpp})
+        file(READ ${_log_cpp} _log_src)
+        if(_log_src MATCHES "BLACK_J1MINI_LOG_PATCH")
+            message(STATUS "J1 mini: SDK log.cpp Info patch already applied")
+        elseif(_log_src MATCHES "if \(!kVerbose && lv < Level::Error\) return;")
+            string(REPLACE
+                "if (!kVerbose && lv < Level::Error) return;"
+                "/* BLACK_J1MINI_LOG_PATCH: keep Info/Warn in release on the J1 */ if (lv < Level::Info) return;"
+                _log_src "${_log_src}")
+            string(REPLACE
+                "if (lv >= Level::Warn) std::fflush(g_file);"
+                "std::fflush(g_file);"
+                _log_src "${_log_src}")
+            file(WRITE ${_log_cpp} "${_log_src}")
+            message(STATUS "J1 mini: patched SDK log.cpp to keep Info lines in release")
+        else()
+            message(WARNING "J1 mini: SDK log.cpp filter pattern not found; Info logs will be dropped in release")
+        endif()
+    endif()
+endif()
+
 FetchContent_Declare(glslang GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git GIT_TAG 16.0.0 GIT_SHALLOW TRUE)
 FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0 GIT_SHALLOW TRUE)
 FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG v1.91.0 GIT_SHALLOW TRUE)
