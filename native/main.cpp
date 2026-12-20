@@ -48,6 +48,11 @@ std::string Utf8(const wchar_t* w) {
 
 // the log's lines to logcat as well: stderr is read on a thread of its own
 void LogToLogcat() {
+    // stderr into a pipe is fully buffered by default: the sparse boot logs after the settings
+    // dump (guest space, d3d CreateDevice, every gles2: line) sat in the stdio buffer and never
+    // reached logcat while the game ran (M4 full-6: overlay presenting, zero backend logs)
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    setvbuf(stdout, nullptr, _IONBF, 0);
     int fds[2];
     if (pipe(fds)) return;
     dup2(fds[1], STDERR_FILENO);
