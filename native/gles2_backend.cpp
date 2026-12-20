@@ -1022,6 +1022,8 @@ private:
     // uniforms only ~8ms, so ~610ms sat in the unmeasured rest of Draw
     double t_setup_ms_ = 0, t_fbo_state_ms_ = 0, t_texbind_ms_ = 0;
     double t_vupload_ms_ = 0, t_gldraw_ms_ = 0;
+    double t_vorphan_ms_ = 0, t_vcopy_ms_ = 0, t_vsub_ms_ = 0, t_vattrib_ms_ = 0;
+    std::vector<uint8_t> vstaging_;
     uint64_t vbytes_ = 0, ibytes_ = 0;
     uint64_t tex_uploads_ = 0, tex_upload_bytes_ = 0, target_uploads_ = 0;
     void BindFboRaw(GLuint fbo) {
@@ -1980,6 +1982,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         return;
     }
     if (dyn_orphan_ || dyn_at_ + need > kUploadSize) {
+        auto orph_t0 = std::chrono::steady_clock::now();
         glBindBuffer(GL_ARRAY_BUFFER, dyn_vbo_[dyn_ring_]);
         glBufferData(GL_ARRAY_BUFFER, kUploadSize, nullptr, GL_DYNAMIC_DRAW);  // orphan
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dyn_ibo_[dyn_ring_]);
@@ -1989,17 +1992,30 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         dyn_iat_ = 0;
         dyn_orphan_ = false;
         ring_orphans_++;
+        t_vorphan_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - orph_t0).count();
     }
     vbytes_ += need;
     uint32_t voff[16] = {};
-    glBindBuffer(GL_ARRAY_BUFFER, dyn_vbo_[dyn_ring_]);
-    for (uint32_t i = 0; i < a.buffer_count; i++) {
-        const VertexBuffer& b = a.buffers[i];
-        voff[i] = dyn_at_;
-        if (b.src && b.bytes)
-            glBufferSubData(GL_ARRAY_BUFFER, GLintptr(dyn_at_), GLsizeiptr(b.bytes), b.src);
-        dyn_at_ += (b.bytes + 15) & ~15u;
+    // stage guest->CPU first (timed apart from the driver), then ONE SubData:
+    // per-buffer SubData on the Mali driver may sync/flush per call
+    {
+        auto copy_t0 = std::chrono::steady_clock::now();
+        if (vstaging_.size() < need) vstaging_.resize(need);
+        uint32_t at = 0;
+        for (uint32_t i = 0; i < a.buffer_count; i++) {
+            const VertexBuffer& b = a.buffers[i];
+            voff[i] = dyn_at_ + at;
+            if (b.src && b.bytes) std::memcpy(vstaging_.data() + at, b.src, b.bytes);
+            at += (b.bytes + 15) & ~15u;
+        }
+        t_vcopy_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copy_t0).count();
+        auto sub_t0 = std::chrono::steady_clock::now();
+        glBindBuffer(GL_ARRAY_BUFFER, dyn_vbo_[dyn_ring_]);
+        if (need) glBufferSubData(GL_ARRAY_BUFFER, GLintptr(dyn_at_), GLsizeiptr(need), vstaging_.data());
+        dyn_at_ += need;
+        t_vsub_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sub_t0).count();
     }
+    auto attrib_t0 = std::chrono::steady_clock::now();
     uint32_t want_mask = 0;
     for (int r = 0; r < 16; r++) {
         if (prog->attr[r] < 0) continue;
@@ -2013,6 +2029,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
                               GLsizei(b.stride),
                               reinterpret_cast<const void*>(uintptr_t(voff[e.buffer] + e.offset)));
     }
+    t_vattrib_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attrib_t0).count();
     t_vupload_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vup_t0).count();
     auto gldraw_t0 = std::chrono::steady_clock::now();
     reached_gl_++;
@@ -2358,10 +2375,10 @@ void Gles2Backend::Present(const Surface& front) {
     }
     presents_++;
     presents_done_.store(presents_);
-    dyn_ring_ = (dyn_ring_ + 1) % kDynRings;
-    dyn_at_ = 0;
-    dyn_iat_ = 0;
-    dyn_orphan_ = true;
+    // full-24: do NOT orphan/reset per frame. full-23 orphaned a 4MB+1MB ring
+    // every frame (orphans 1.0) and vupload was 606ms for 22KB. Append until
+    // wrap; orphan only then, so reuse distance is the whole ring.
+    (void)0;
     ReleaseOldTextures();
     fps_n_++;
     auto now = std::chrono::steady_clock::now();
@@ -2414,13 +2431,16 @@ void Gles2Backend::MaybeDiag() {
          (unsigned long long)target_uploads_);
     double frames = std::max(1.0, double(presents_ - diag_presents_));
     LOGI("gles2: perf draw-fine ms/frame setup %.2f fbo_state %.2f texbind %.2f vupload %.2f "
-         "gldraw %.2f | vbytes %.0f ibytes %.0f fbo_binds %.1f depth_attaches %.1f orphans %.1f",
+         "gldraw %.2f | vbytes %.0f ibytes %.0f fbo_binds %.1f depth_attaches %.1f orphans %.1f "
+         "vorphan %.2f vcopy %.2f vsub %.2f vattrib %.2f",
          (t_setup_ms_ - t_bindtex_ms_) / frames, t_fbo_state_ms_ / frames, t_texbind_ms_ / frames,
          t_vupload_ms_ / frames, t_gldraw_ms_ / frames, vbytes_ / frames, ibytes_ / frames,
-         fbo_binds_ / frames, depth_attaches_ / frames, ring_orphans_ / frames);
+         fbo_binds_ / frames, depth_attaches_ / frames, ring_orphans_ / frames,
+         t_vorphan_ms_ / frames, t_vcopy_ms_ / frames, t_vsub_ms_ / frames, t_vattrib_ms_ / frames);
     t_draw_ms_ = t_present_ms_ = t_swap_ms_ = t_ui_ms_ = 0;
     t_bindtex_ms_ = t_uniforms_ms_ = t_assemble_ms_ = 0;
     t_setup_ms_ = t_fbo_state_ms_ = t_texbind_ms_ = t_vupload_ms_ = t_gldraw_ms_ = 0;
+    t_vorphan_ms_ = t_vcopy_ms_ = t_vsub_ms_ = t_vattrib_ms_ = 0;
     vbytes_ = ibytes_ = 0;
     fbo_binds_ = depth_attaches_ = ring_orphans_ = 0;
     tex_uploads_ = tex_upload_bytes_ = target_uploads_ = 0;
