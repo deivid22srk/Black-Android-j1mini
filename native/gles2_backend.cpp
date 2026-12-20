@@ -12,6 +12,7 @@
 // (src/d3d/render_thread.cpp). The context is made current at the top of each entry point instead of
 // trusting which thread SDL left it on.
 #include <SDL3/SDL.h>
+#include <android/log.h>
 #include <SDL3/SDL_opengles2.h>
 
 #include <algorithm>
@@ -644,7 +645,7 @@ bool Gles2Backend::CreateFixedObjects() {
 }
 
 bool Gles2Backend::Init(uint32_t width, uint32_t height) {
-    LOGI("gles2: Init %ux%u", width, height);
+    __android_log_print(ANDROID_LOG_INFO, "BLACK", "gles2: Init %ux%u (direct)", width, height);
     guest_w_ = width;
     guest_h_ = height;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -1638,7 +1639,7 @@ Gles2Backend* g_gles2 = nullptr;
 }  // namespace
 
 std::unique_ptr<Backend> CreateBackend() {
-    LOGI("gles2: CreateBackend");
+    __android_log_print(ANDROID_LOG_INFO, "BLACK", "gles2: CreateBackend (direct)");
     auto backend = std::make_unique<Gles2Backend>();
     g_gles2 = backend.get();
     return backend;
