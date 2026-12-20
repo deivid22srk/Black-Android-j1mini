@@ -24,6 +24,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <regex>
 #include <set>
 #include <thread>
 #include <unordered_map>
@@ -41,6 +42,11 @@
 #include "game/effects.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
+
+#include <SPIRV/GlslangToSpv.h>
+#include <glslang/Public/ResourceLimits.h>
+#include <glslang/Public/ShaderLang.h>
+#include <spirv_glsl.hpp>
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "host.h"
@@ -196,8 +202,11 @@ void ReadGuestPoint(uint32_t points, uint32_t i, int32_t& x, int32_t& y) {
 // flat fallback program below: geometry, state, targets and present all run for real, the picture
 // is flat magenta, and the log says why. Nothing here pretends to be the game's shading.
 
+struct GlUniform { GLint loc = -1; GLint size = 0; GLenum type = 0; std::string name; };
 struct GlProgram {
     GLuint prog = 0;
+    std::vector<GlUniform> uniforms;
+    bool translated = false;
     // attribute locations by guest register, -1 when the program does not read that register
     int attr[16];
     GlProgram() { for (int& a : attr) a = -1; }
@@ -251,17 +260,174 @@ bool LinkGl(GlProgram& p, const std::string& vs_src, const std::string& fs_src) 
         std::snprintf(name, sizeof(name), "v%d", r);
         p.attr[r] = glGetAttribLocation(p.prog, name);
     }
+    GLint nuni = 0;
+    glGetProgramiv(p.prog, GL_ACTIVE_UNIFORMS, &nuni);
+    for (GLint i = 0; i < nuni; i++) {
+        char name[128] = {};
+        GLsizei len = 0;
+        GlUniform u;
+        glGetActiveUniform(p.prog, GLuint(i), sizeof(name), &len, &u.size, &u.type, name);
+        u.name = name;
+        // array uniforms report as name[0]; the location lookup wants that spelling
+        u.loc = glGetUniformLocation(p.prog, name);
+        p.uniforms.push_back(std::move(u));
+    }
     return true;
 }
 
-// TODO(M2): the real translator. Returns empty until the SPIRV-Cross route lands; callers fall back.
+// ---- HLSL -> SPIR-V (glslang, same front end as vk_shader.cpp) -> GLSL ES 1.00 (SPIRV-Cross)
+// Runtime translation, cached per program key in EnsureProgram: the menu's shader set is finite
+// and small, and a shader that fails any step keeps the flat fallback instead of taking the
+// frame down. UBOs are flattened to plain uniforms (ES 1.00 has no uniform blocks) and stage
+// IO is renamed by location (v<reg> attributes, var<loc> varyings) so the two stages link by
+// name as ES 1.00 requires.
+
+struct Param { std::string type, name; };
+bool OpaqueType(const std::string& type) {
+    return type.find("Texture") != std::string::npos || type.find("Sampler") != std::string::npos;
+}
+std::vector<Param> SplitParams(const std::string& list) {
+    std::vector<Param> out;
+    static const std::regex one(R"(\s*(.*?)\s*(\w+)\s*(,|$))");
+    for (auto it = std::sregex_iterator(list.begin(), list.end(), one); it != std::sregex_iterator(); ++it)
+        if ((*it)[2].length()) out.push_back({(*it)[1], (*it)[2]});
+    return out;
+}
+size_t CloseBrace(const std::string& s, size_t open) {
+    int depth = 0;
+    for (size_t i = open; i < s.size(); i++) {
+        if (s[i] == '{') depth++;
+        if (s[i] == '}' && --depth == 0) return i + 1;
+    }
+    return std::string::npos;
+}
+// same opaque-parameter specialization as vk_shader.cpp: glslang hands texture/sampler params
+// through function variables, which SPIR-V forbids for opaque types
+std::string SpecializeOpaque(const std::string& hlsl) {
+    static const std::regex def(R"(\n(\w[\w<>]*)[ \t]+(\w+)\(([^()]*)\)\s*\{)");
+    std::string s = hlsl, made;
+    size_t from = 0;
+    for (std::smatch m; std::regex_search(s.cbegin() + long(from), s.cend(), m, def);) {
+        size_t start = from + size_t(m.position(0)), open = start + size_t(m.length(0)) - 1, end = CloseBrace(s, open);
+        std::vector<Param> params = SplitParams(m[3]);
+        size_t opaque = 0;
+        while (opaque < params.size() && OpaqueType(params[opaque].type)) opaque++;
+        if (!opaque || end == std::string::npos) { from = open; continue; }
+        std::string type = m[1], name = m[2], body = s.substr(open, end - open), rest;
+        for (size_t i = opaque; i < params.size(); i++)
+            rest += (i > opaque ? ", " : "") + params[i].type + " " + params[i].name;
+        s.erase(start, end - start);
+        std::string pattern = "\\b" + name + "\\(";
+        for (size_t i = 0; i < opaque; i++) pattern += R"(\s*(\w+)\s*,)";
+        const std::regex call(pattern);
+        std::string out;
+        size_t at = 0;
+        for (std::smatch c; std::regex_search(s.cbegin() + long(at), s.cend(), c, call);) {
+            std::string spec = name, copy = body;
+            for (size_t i = 0; i < opaque; i++) {
+                spec += "_" + c[i + 1].str();
+                copy = std::regex_replace(copy, std::regex("\\b" + params[i].name + "\\b"), c[i + 1].str());
+            }
+            std::string decl = "\n" + type + " " + spec + "(" + rest + ") " + copy + "\n";
+            if (made.find(decl) == std::string::npos) made += decl;
+            out += s.substr(at, size_t(c.position(0))) + spec + "(";
+            at += size_t(c.position(0)) + size_t(c.length(0));
+        }
+        s = out + s.substr(at);
+    }
+    if (made.empty()) return hlsl;
+    size_t main = s.rfind("\nfloat4 main(");
+    if (main == std::string::npos) return hlsl;
+    return s.insert(main, made);
+}
+
+std::string AdaptHlsl(const std::string& hlsl) {
+    std::string s = SpecializeOpaque(hlsl);
+    for (size_t at; (at = s.find("1.#INF")) != std::string::npos;) s.replace(at, 6, "asfloat(0x7F800000u)");
+    static const std::regex attr(R"((\n[ \t]*)(\w+ v\d+ : ATTR(\d+);))");
+    return std::regex_replace(s, attr, "$1[[vk::location($3)]] $2");
+}
+
+bool HlslToSpirv(const std::string& hlsl, bool vertex, std::vector<uint32_t>& spirv) {
+    static std::once_flag once;
+    std::call_once(once, [] { glslang::InitializeProcess(); });
+    EShLanguage lang = vertex ? EShLangVertex : EShLangFragment;
+    std::string text = AdaptHlsl(hlsl);
+    const char* src = text.c_str();
+    glslang::TShader sh(lang);
+    sh.setStrings(&src, 1);
+    sh.setEntryPoint("main");
+    sh.setSourceEntryPoint("main");
+    sh.setEnvInput(glslang::EShSourceHlsl, lang, glslang::EShClientVulkan, 100);
+    sh.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
+    sh.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+    sh.setHlslIoMapping(true);
+    sh.setAutoMapBindings(true);
+    sh.setAutoMapLocations(true);
+    auto messages = EShMessages(EShMsgSpvRules | EShMsgVulkanRules | EShMsgReadHlsl | EShMsgHlslOffsets);
+    if (!sh.parse(GetDefaultResources(), 100, false, messages)) {
+        LOG_FIRST(4, "gles2: HLSL %s parse failed: %s", vertex ? "vs" : "ps", sh.getInfoLog());
+        return false;
+    }
+    glslang::TProgram program;
+    program.addShader(&sh);
+    if (!program.link(messages) || !program.mapIO()) {
+        LOG_FIRST(4, "gles2: HLSL %s link failed: %s", vertex ? "vs" : "ps", program.getInfoLog());
+        return false;
+    }
+    glslang::SpvOptions options;
+    options.disableOptimizer = true;
+    options.validate = false;
+    spirv.clear();
+    glslang::GlslangToSpv(*program.getIntermediate(lang), spirv, &options);
+    return !spirv.empty();
+}
+
+std::string SpirvToGlslEs(const std::vector<uint32_t>& spirv, bool vertex) {
+    try {
+        spirv_cross::CompilerGLSL compiler(spirv);
+        spirv_cross::CompilerGLSL::Options options;
+        options.version = 100;
+        options.es = true;
+        options.vertex.fixup_clipspace = false;  // SDK VS already emits the fallback's NDC convention
+        options.vertex.flip_vert_y = false;
+        compiler.set_common_options(options);
+        auto resources = compiler.get_shader_resources();
+        for (auto& ubo : resources.uniform_buffers) compiler.flatten_buffer_block(ubo.id);
+        compiler.build_combined_image_samplers();
+        for (auto& remap : compiler.get_combined_image_samplers()) {
+            uint32_t binding = compiler.get_decoration(remap.texture_id, spv::DecorationBinding);
+            char name[16];
+            std::snprintf(name, sizeof(name), "tex%u", binding & 3);
+            compiler.set_name(remap.combined_id, name);
+        }
+        resources = compiler.get_shader_resources();
+        for (auto& in : resources.stage_inputs) {
+            if (!compiler.has_decoration(in.id, spv::DecorationLocation)) continue;
+            uint32_t loc = compiler.get_decoration(in.id, spv::DecorationLocation);
+            char name[16];
+            if (vertex) std::snprintf(name, sizeof(name), "v%u", loc);
+            else std::snprintf(name, sizeof(name), "var%u", loc);
+            compiler.set_name(in.id, name);
+        }
+        for (auto& out : resources.stage_outputs) {
+            if (!compiler.has_decoration(out.id, spv::DecorationLocation)) continue;
+            uint32_t loc = compiler.get_decoration(out.id, spv::DecorationLocation);
+            char name[16];
+            std::snprintf(name, sizeof(name), "var%u", loc);
+            compiler.set_name(out.id, name);
+        }
+        return compiler.compile();
+    } catch (const std::exception& e) {
+        LOG_FIRST(4, "gles2: SPIRV-Cross %s failed: %s", vertex ? "vs" : "ps", e.what());
+        return {};
+    }
+}
+
 std::string TranslateHlsl(const std::string& hlsl, bool vertex) {
-    (void)hlsl;
-    static std::atomic<bool> logged{false};
-    if (!logged.exchange(true))
-        LOGW("gles2: HLSL->GLSL ES translation is a stub (M2); draws use the flat fallback program");
-    (void)vertex;
-    return {};
+    std::vector<uint32_t> spirv;
+    if (!HlslToSpirv(hlsl, vertex, spirv)) return {};
+    return SpirvToGlslEs(spirv, vertex);
 }
 
 // the fallback: position from register 0 as-is (pretransformed and fixed-function draws land roughly
@@ -398,6 +564,154 @@ void FillCombinerConstants(const State& s, DrawConstants& c) {
     Color(SimpleState(s, kMPsFinalConstant0), c.pc[16]);
     Color(SimpleState(s, kMPsFinalConstant1), c.pc[17]);
     Color(s.rs[kRsTextureFactor], c.tfactor);
+}
+
+// ---- uniform upload for translated programs: flattened UBO members arrive as plain uniforms
+// whose names carry the HLSL member name (surf, pc, c, ...); match by whole name token so
+// texsize never answers for surf and pc never answers for c.
+
+struct UniformSource { const float* data; int vec4s; bool matrix; };
+
+bool NameHasToken(const std::string& name, const char* token) {
+    size_t n = std::strlen(token);
+    for (size_t at = name.find(token); at != std::string::npos; at = name.find(token, at + 1)) {
+        bool left = at == 0 || !(std::isalnum((unsigned char)name[at - 1]) || name[at - 1] == '_');
+        size_t end = at + n;
+        bool right = end >= name.size() || !(std::isalnum((unsigned char)name[end]) || name[end] == '_');
+        if (left && right) return true;
+    }
+    return false;
+}
+
+void UploadUniforms(const GlProgram& p, const State& s, const DrawConstants& c) {
+    struct Entry { const char* token; UniformSource src; };
+    const Entry entries[] = {
+        {"c", {s.vsc.data()->data(), 192, false}},
+        {"surf", {c.surf, 1, false}},       {"fogp", {c.fog, 1, false}},
+        {"fogcolor", {c.fog_color, 1, false}}, {"misc", {c.misc, 1, false}},
+        {"pc", {c.pc[0], 18, false}},       {"tfactor", {c.tfactor, 1, false}},
+        {"texsize", {c.texsize[0], 4, false}}, {"bumpmat", {c.bump[0], 4, false}},
+        {"bumplum", {c.bumpl[0], 4, false}}, {"wvp", {c.wvp, 4, true}},
+        {"ext", {c.ext, 1, false}},         {"spread", {c.spread[0], 4, false}},
+        {"wv", {c.wv, 4, true}},            {"wvn", {c.wvn, 4, true}},
+        {"tm", {c.tm[0], 16, true}},        {"mat", {c.mat[0], 5, false}},
+        {"amb", {c.amb, 1, false}},         {"lt", {c.lt[0][0], 56, false}},
+        {"rtshift", {c.rtshift, 1, false}},
+    };
+    for (const auto& u : p.uniforms) {
+        if (u.loc < 0) continue;
+        // samplers tex0..tex3 (and the fallback's t0..t3) bind to their stage unit
+        bool sampler = false;
+        for (int i = 0; i < 4; i++) {
+            char tex[8], t[4];
+            std::snprintf(tex, sizeof(tex), "tex%d", i);
+            std::snprintf(t, sizeof(t), "t%d", i);
+            if (NameHasToken(u.name, tex) || u.name == t) {
+                glUniform1i(u.loc, i);
+                sampler = true;
+                break;
+            }
+        }
+        if (sampler) continue;
+        if (u.name == "u_surf") continue;  // fallback only, set by the caller
+        for (const auto& e : entries) {
+            if (!NameHasToken(u.name, e.token)) continue;
+            int count = std::min(u.size, e.src.matrix ? e.src.vec4s / 4 : e.src.vec4s);
+            if (count <= 0) break;
+            if (e.src.matrix) glUniformMatrix4fv(u.loc, count, GL_FALSE, e.src.data);
+            else glUniform4fv(u.loc, count, e.src.data);
+            break;
+        }
+    }
+}
+
+void FillTextureConstants(const State& s, const DrawTextures& stages, DrawConstants& c) {
+    for (int i = 0; i < 4; i++) {
+        TextureDesc d;
+        if (s.textures[size_t(i)] && Describe(s.textures[size_t(i)], d)) {
+            c.texsize[i][0] = float(d.width);
+            c.texsize[i][1] = float(d.height);
+            if (stages.rt[i] && d.width && d.height) {
+                c.texsize[i][2] = -0.5f / float(d.width);
+                c.texsize[i][3] = -0.5f / float(d.height);
+            }
+        }
+        const auto& t = s.tss[size_t(i)];
+        c.bump[i][0] = Bits(t[kTssBumpEnvMat00]);
+        c.bump[i][1] = Bits(t[kTssBumpEnvMat01]);
+        c.bump[i][2] = Bits(t[kTssBumpEnvMat10]);
+        c.bump[i][3] = Bits(t[kTssBumpEnvMat11]);
+        c.bumpl[i][0] = Bits(t[kTssBumpEnvLScale]);
+        c.bumpl[i][1] = Bits(t[kTssBumpEnvLOffset]);
+    }
+}
+
+void MatMul4(const float* x, const float* y, float* o) {
+    for (int r = 0; r < 4; r++)
+        for (int col = 0; col < 4; col++)
+            o[r * 4 + col] = x[r * 4] * y[col] + x[r * 4 + 1] * y[4 + col] + x[r * 4 + 2] * y[8 + col] +
+                             x[r * 4 + 3] * y[12 + col];
+}
+void Transpose4(const float* m, float* o) {
+    for (int r = 0; r < 4; r++)
+        for (int col = 0; col < 4; col++) o[col * 4 + r] = m[r * 4 + col];
+}
+
+void FillTransformConstants(const State& s, GuestExtent size, DrawConstants& c) {
+    float wv[16], wvp[16];
+    MatMul4(s.transforms[256].data(), s.transforms[2].data(), wv);
+    MatMul4(wv, s.transforms[3].data(), wvp);
+    const auto& v = s.viewport;
+    float sx = size.w ? float(v.w) / size.w : 1, sy = size.h ? float(v.h) / size.h : 1;
+    float ox = size.w ? (2.0f * v.x + v.w) / size.w - 1 : 0;
+    float oy = size.h ? 1 - (2.0f * v.y + v.h) / size.h : 0;
+    float vpm[16] = {sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, v.max_z - v.min_z, 0, ox, oy, v.min_z, 1};
+    float full[16];
+    MatMul4(wvp, vpm, full);
+    Transpose4(full, c.wvp);
+    Transpose4(wv, c.wv);
+    float n[16] = {};
+    float det = wv[0] * (wv[5] * wv[10] - wv[6] * wv[9]) - wv[1] * (wv[4] * wv[10] - wv[6] * wv[8]) +
+                wv[2] * (wv[4] * wv[9] - wv[5] * wv[8]);
+    float id = det != 0 ? 1.0f / det : 0.0f;
+    for (int r = 0; r < 3; r++)
+        for (int col = 0; col < 3; col++) {
+            int r1 = (r + 1) % 3, r2 = (r + 2) % 3, c1 = (col + 1) % 3, c2 = (col + 2) % 3;
+            n[r * 4 + col] = (wv[r1 * 4 + c1] * wv[r2 * 4 + c2] - wv[r1 * 4 + c2] * wv[r2 * 4 + c1]) * id;
+        }
+    Transpose4(n, c.wvn);
+    for (int t = 0; t < 4; t++) Transpose4(s.transforms[16 + size_t(t)].data(), c.tm[t]);
+}
+
+void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c) {
+    std::memcpy(c.mat, s.material.data(), sizeof(float) * 16);
+    c.mat[4][0] = s.material[16];
+    Color(s.rs[kRsAmbient], c.amb);
+    const float* vm = s.transforms[2].data();
+    for (int i = 0; i < 8; i++) {
+        if (!((fk.types >> (i * 2)) & 3)) continue;
+        float f[26];
+        std::memcpy(f, s.lights[size_t(i)].data(), sizeof(f));
+        float (*o)[4] = c.lt[i];
+        for (int j = 0; j < 4; j++) {
+            o[0][j] = f[1 + j];
+            o[1][j] = f[5 + j];
+            o[2][j] = f[9 + j];
+        }
+        const float* pos = f + 13;
+        const float* dir = f + 16;
+        for (int j = 0; j < 3; j++) {
+            o[3][j] = pos[0] * vm[j] + pos[1] * vm[4 + j] + pos[2] * vm[8 + j] + vm[12 + j];
+            o[4][j] = dir[0] * vm[j] + dir[1] * vm[4 + j] + dir[2] * vm[8 + j];
+        }
+        o[3][3] = f[19];
+        o[4][3] = f[20];
+        o[5][0] = f[21];
+        o[5][1] = f[22];
+        o[5][2] = f[23];
+        o[6][0] = std::cos(f[24] * 0.5f);
+        o[6][1] = std::cos(f[25] * 0.5f);
+    }
 }
 
 // ---- targets and textures
@@ -1137,9 +1451,14 @@ GlProgram* Gles2Backend::EnsureProgram(const State& s, const Assembled& a, DrawS
     std::string fs = TranslateHlsl(PixelHlsl(pk), false);
     GlProgram& p = programs_[key];
     if (vs.empty() || fs.empty() || !LinkGl(p, vs, fs)) {
-        // stub path: every key shares the fallback's shape but keeps its own cache slot, so the day
-        // translation lands, only TranslateHlsl changes
+        // a shader that fails translation/link keeps the flat fallback for its key only
         p = fallback_prog_;
+        LOG_FIRST(8, "gles2: program %016llx fell back to flat (vs %zu fs %zu bytes)",
+                  (unsigned long long)key, vs.size(), fs.size());
+    } else {
+        p.translated = true;
+        LOG_FIRST(8, "gles2: translated program %016llx uniforms %zu", (unsigned long long)key,
+                  p.uniforms.size());
     }
     return &p;
 }
@@ -1285,9 +1604,9 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     FillSurfaceConstants(s, size, c);
     FillFogConstants(s, c);
     FillCombinerConstants(s, c);
-    // TODO(M2): upload c and s.vsc as uniforms once translated shaders name them; filled above so
-    // the values are already right when that lands
-    (void)c;
+    FillTextureConstants(s, stages, c);
+    FillTransformConstants(s, size, c);
+    FillLightConstants(s, sh.fk, c);
 
     BindTargetFbo(rt, ds);
     if (rt) { rt->drawn = true; rt->n_draws++; }
@@ -1312,6 +1631,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     ApplyFixedState(s, a);
     glUseProgram(prog->prog);
+    UploadUniforms(*prog, s, c);
     {
         GLint loc = glGetUniformLocation(prog->prog, "u_surf");
         if (loc >= 0) glUniform2f(loc, float(size.w), float(size.h));
@@ -1325,9 +1645,13 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         glActiveTexture(GL_TEXTURE0 + i);
         glBindTexture(stages.target[i], stages.tex[i]);
         ApplySampler(s, i, stages);
-        char name[4];
-        std::snprintf(name, sizeof(name), "t%d", i);
+        char name[8];
+        std::snprintf(name, sizeof(name), "tex%d", i);
         GLint loc = glGetUniformLocation(prog->prog, name);
+        if (loc < 0) {
+            std::snprintf(name, sizeof(name), "t%d", i);
+            loc = glGetUniformLocation(prog->prog, name);
+        }
         if (loc >= 0) glUniform1i(loc, i);
     }
     glActiveTexture(GL_TEXTURE0);
