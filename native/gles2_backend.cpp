@@ -684,7 +684,9 @@ bool Gles2Backend::Init(uint32_t width, uint32_t height) {
         return false;
     }
     int swap_rc = SDL_GL_SetSwapInterval(1);
-    LOGI("gles2: SetSwapInterval(1) rc %d, interval now %d", swap_rc, SDL_GL_GetSwapInterval());
+    int swap_interval = -99;
+    SDL_GL_GetSwapInterval(&swap_interval);
+    LOGI("gles2: SetSwapInterval(1) rc %d, interval now %d", swap_rc, swap_interval);
     LogLimits();
     if (!CreateFixedObjects()) return false;
     scale_ = std::min(app::RenderScale(guest_h_), kRenderScaleCap);
