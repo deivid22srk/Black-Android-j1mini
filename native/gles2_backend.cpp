@@ -1522,6 +1522,16 @@ void Gles2Backend::ApplySampler(const State& s, int i, const DrawTextures& stage
 // that truly does not declare the array (VC in the FS) needs no harmonization: the Mali
 // linker only rejects two declarations of different sizes, and injecting an unused
 // VC[192] into the FS would blow its uniform budget for nothing.
+// Size alone was not enough (full-18: compile passed, link failed "L0010 Uniform 'DC'
+// differ on precision"): the VS declares "uniform vec4 DC[24]" (vertex default precision
+// is highp) while the FS declares "uniform mediump vec4 DC[24]" after the highp->mediump
+// rewrite, and the Mali linker requires a shared uniform to carry the same precision in
+// both stages. Fragment highp is not guaranteed on Mali-400, so the shared declaration
+// goes mediump in BOTH stages. Only arrays declared in both stages are touched: VC is
+// VS-only in the menu programs and keeps highp, which its transform constants want.
+// The same precision rule applies to varyings (VS default highp vs FS default mediump),
+// so var<loc> declarations are pinned to mediump in both stages too -- that is the
+// precision the fragment side interpolates at anyway.
 size_t FindUniformArray(const std::string& src, const char* name, std::string* decl_out) {
     for (const char* q : {"uniform vec4 ", "uniform mediump vec4 ", "uniform highp vec4 ",
                           "uniform lowp vec4 "}) {
@@ -1548,19 +1558,29 @@ void SetUniformArraySize(std::string& src, const char* name, int size) {
     if (close == std::string::npos) return;
     char buf[80];
     // replace through the original "];" too: stopping at close kept it and
-    // produced "DC[24]];" (full-17 shader compile L0001 on both stages)
-    std::snprintf(buf, sizeof(buf), "%s%d];", decl.c_str(), size);
+    // produced "DC[24]];" (full-17 shader compile L0001 on both stages).
+    // The declaration is rewritten with an explicit mediump qualifier in both
+    // stages: a shared uniform must carry the same precision in VS and FS or
+    // the Mali linker rejects it (full-18 L0010 differ on precision), and
+    // fragment highp is not guaranteed on Mali-400.
+    std::snprintf(buf, sizeof(buf), "uniform mediump vec4 %s[%d];", name, size);
     src.replace(at, close + 2 - at, buf);
 }
 void HarmonizeUniformArrays(std::string& vs, std::string& fs) {
     for (const char* name : {"DC", "VC"}) {
         int a = UniformArraySize(vs, name), b = UniformArraySize(fs, name);
-        if (a < 0 || b < 0 || a == b) continue;
+        if (a < 0 || b < 0) continue;  // single-stage array: leave size and precision alone
         int m = std::max(a, b);
         SetUniformArraySize(vs, name, m);
         SetUniformArraySize(fs, name, m);
-        LOGI("gles2: harmonized uniform %s array %d/%d -> %d", name, a, b, m);
+        LOGI("gles2: harmonized uniform %s array %d/%d -> %d precision mediump", name, a, b, m);
     }
+    // varyings link by name and the Mali linker applies the same precision rule:
+    // VS declarations default to highp, FS to mediump. Pin var<loc> to mediump
+    // in both stages (the fragment interpolation precision on Mali-400 anyway).
+    static const std::regex var_decl(R"(varying (?:highp |mediump |lowp )?(vec[234]|float|mat[234]) (var[0-9]+);)");
+    vs = std::regex_replace(vs, var_decl, "varying mediump $1 $2;");
+    fs = std::regex_replace(fs, var_decl, "varying mediump $1 $2;");
 }
 
 GlProgram* Gles2Backend::EnsureProgram(const State& s, const Assembled& a, DrawShaders& sh,
