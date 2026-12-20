@@ -116,3 +116,47 @@ jobs:
 
       - name: Compile host + SDK runtime objects (no link)
         run: cmake --build build-probe --target main --parallel 4
+
+  full-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - name: Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-34" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" > /dev/null
+      - name: Build full-stub APK (armeabi-v7a, host+runtime+GLES2, no game code)
+        run: |
+          for attempt in 1 2 3; do
+            if sh gradlew assembleRelease -PblackAbi=armeabi-v7a -PblackFullStub=true --stacktrace; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              wait=$((attempt * 60))
+              echo "::warning::Gradle attempt $attempt failed (possibly Maven 429); retrying in ${wait}s"
+              sleep "$wait"
+            fi
+          done
+          echo "::error::Gradle failed after 3 attempts"
+          exit 1
+      - name: Check the APK really is armeabi-v7a
+        run: |
+          apk=app/build/outputs/apk/release/app-release.apk
+          unzip -l "$apk" | grep -E "lib/(armeabi-v7a|arm64-v8a)/" || true
+          unzip -l "$apk" | grep -q "lib/armeabi-v7a/libmain.so"
+          if unzip -l "$apk" | grep -q "lib/arm64-v8a/"; then
+            echo "::error::arm64 libraries in the J1 mini APK"; exit 1
+          fi
+          mv "$apk" "Black-J1mini-fullstub-${{ github.run_number }}.apk"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: Black-J1mini-fullstub-${{ github.run_number }}
+          path: Black-J1mini-fullstub-${{ github.run_number }}.apk
+          if-no-files-found: error
