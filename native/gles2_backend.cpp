@@ -266,13 +266,22 @@ std::string TranslateHlsl(const std::string& hlsl, bool vertex) {
 
 // the fallback: position from register 0 as-is (pretransformed and fixed-function draws land roughly
 // where the game put them; programmable draws are wrong until translation exists), flat colour out
+// M4 black screen: register 0 of the frontend draws is XYZRHW screen space (pixels, 0..640x0..480),
+// not clip space. Feeding it raw to gl_Position clipped every vertex outside the frustum, so 7216
+// magenta draws produced a black target over a black clear. Pixel-sized positions convert to NDC
+// against the guest surface size; clip-sized ones (programmable draws) pass through unchanged.
 const char* kFallbackVs =
     "attribute vec4 v0;\n"
-    "void main() { gl_Position = vec4(v0.xy, v0.z, v0.w == 0.0 ? 1.0 : v0.w); gl_PointSize = 1.0; }\n";
+    "uniform vec2 u_surf;\n"
+    "void main() {\n"
+    "    vec2 xy = v0.xy;\n"
+    "    if (abs(xy.x) > 2.0 || abs(xy.y) > 2.0)\n"
+    "        xy = vec2(2.0 * xy.x / u_surf.x - 1.0, 1.0 - 2.0 * xy.y / u_surf.y);\n"
+    "    gl_Position = vec4(xy, clamp(v0.z, -1.0, 1.0), 1.0);\n"
+    "    gl_PointSize = 1.0;\n"
+    "}\n";
 const char* kFallbackFs =
     "precision mediump float;\n"
-    "uniform sampler2D t0;\n"
-    "varying vec2 uv;\n"
     "void main() { gl_FragColor = vec4(1.0, 0.0, 1.0, 1.0); }\n";
 // present/blit quad: uvrect in guest orientation, gamma through the LUT when the ramp is not identity
 const char* kQuadVs =
@@ -403,6 +412,7 @@ struct Target {
     uint32_t data = 0, bytes = 0;
     uint64_t epoch = 0, sig = 0;
     bool drawn = false;
+    uint64_t n_draws = 0, n_clears = 0;
     std::vector<uint8_t> read;
     GLuint fb_tex = 0;  // feedback copy, read by draws that sample the target they render to
     explicit operator bool() const { return fbo != 0; }
@@ -579,6 +589,8 @@ private:
     std::chrono::steady_clock::time_point diag_t_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_swap_ = std::chrono::steady_clock::now();
     uint64_t diag_presents_ = 0, diag_clears_ = 0, diag_draws_ = 0, diag_copies_ = 0;
+    uint32_t last_clear_color_ = 0;
+    bool diag_readback_due_ = false;
     std::atomic<uint64_t> presents_done_{0};
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
@@ -1261,7 +1273,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     (void)c;
 
     BindTargetFbo(rt, ds);
-    if (rt) rt->drawn = true;
+    if (rt) { rt->drawn = true; rt->n_draws++; }
     if (ds) ds->drawn = true;
     Target& bt = rt ? *rt : *ds;
     float W = float(bt.w), H = float(bt.h);
@@ -1283,6 +1295,15 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     ApplyFixedState(s, a);
     glUseProgram(prog->prog);
+    {
+        GLint loc = glGetUniformLocation(prog->prog, "u_surf");
+        if (loc >= 0) glUniform2f(loc, float(size.w), float(size.h));
+    }
+    if (draws_ <= 3)
+        LOGI("gles2: draw#%llu prim %u count %u idx %u pretrans %d prog %d rt %08X %ux%u vp %.0f,%.0f %.0fx%.0f cw %08X blend %u cull %X",
+             (unsigned long long)draws_, prim, count, a.index_count, int(a.pretransformed), int(sh.prog),
+             rt ? rt->data : 0, size.w, size.h, s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h,
+             SimpleState(s, kMColorWriteEnable), SimpleState(s, kMBlendEnable), s.rs[kRsCullMode]);
     for (int i = 0; i < 4; i++) {
         glActiveTexture(GL_TEXTURE0 + i);
         glBindTexture(stages.target[i], stages.tex[i]);
@@ -1393,8 +1414,9 @@ void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
         const auto& v = s.viewport;
         clear_rect(int32_t(v.x), int32_t(v.y), int32_t(v.x + v.w), int32_t(v.y + v.h));
     }
-    if (rt) rt->drawn = true;
+    if (rt) { rt->drawn = true; rt->n_clears++; }
     if (ds) ds->drawn = true;
+    last_clear_color_ = color;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -1626,6 +1648,24 @@ void Gles2Backend::Present(const Surface& front) {
             Blit(t->tex, t->w, t->h, int32_t((w - vw) / 2), int32_t((h - vh) / 2), int32_t(vw), int32_t(vh),
                  gamma_, false, true);
         }
+        if (diag_readback_due_) {
+            diag_readback_due_ = false;
+            uint8_t win_px[4] = {}, tgt_px[4] = {};
+            glReadPixels(w / 2, h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, win_px);
+            if (t) {
+                BindTargetFbo(t, nullptr);
+                glReadPixels(GLint(t->w / 2), GLint(t->h / 2), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, tgt_px);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            }
+            LOGI("gles2: readback front %08X %ux%u drawn %d gamma %d clear %08X target_px %u,%u,%u,%u window_px %u,%u,%u,%u",
+                 t ? t->data : 0, t ? t->gw : 0, t ? t->gh : 0, t ? int(t->drawn) : -1, int(gamma_),
+                 last_clear_color_, tgt_px[0], tgt_px[1], tgt_px[2], tgt_px[3],
+                 win_px[0], win_px[1], win_px[2], win_px[3]);
+            for (auto& [key, tg] : targets_)
+                LOGI("gles2: target %08X %s guest %ux%u gl %ux%u draws %llu clears %llu drawn %d",
+                     tg.data, tg.depth ? "depth" : "colour", tg.gw, tg.gh, tg.w, tg.h,
+                     (unsigned long long)tg.n_draws, (unsigned long long)tg.n_clears, int(tg.drawn));
+        }
         RenderUi(w, h);
         // honest 60 Hz pacing: the panel is 60 Hz and the title is a 30/60 Hz
         // Xbox game; if EGL ignores the swap interval (CPU ~200% on the J1
@@ -1662,6 +1702,7 @@ void Gles2Backend::MaybeDiag() {
     double el = std::chrono::duration<double>(now - diag_t_).count();
     if (el < 5.0) return;
     diag_t_ = now;
+    diag_readback_due_ = true;
     LOGI("gles2: diag presents %llu/%llu clears %llu draws %llu copies %llu makecurrent_fails %llu "
          "fps %.1f targets %zu | per-s presents %.1f clears %.1f draws %.1f copies %.1f",
          (unsigned long long)presents_, (unsigned long long)present_calls_, (unsigned long long)clears_,
