@@ -40,6 +40,8 @@ android {
                 if (project.hasProperty("xbeImage")) arguments "-DXBE_IMAGE=${project.xbeImage}"
                 // -PblackStub=true forces the no-game stub even when generated/game exists
                 if (project.hasProperty("blackStub")) arguments "-DBLACK_STUB=${project.blackStub}"
+                // -PblackFullStub=true: full host+runtime+GLES2 link against stub generated code
+                if (project.hasProperty("blackFullStub")) arguments "-DBLACK_FULL_STUB=${project.blackFullStub}"
             }
         }
     }
