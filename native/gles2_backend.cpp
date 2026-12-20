@@ -1446,16 +1446,17 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
                 rows = scaled.data();
                 row_pitch = w * 4;
             }
-            // BGRA -> RGBA, rows top-down as DecodeLevel/Vulkan upload them: the
-            // guest shader's v=0 is the top row, and GL samples v=0 from the first
-            // uploaded row, so no flip here (the old flip sampled every texture
-            // upside down). NPOT levels keep clamp/no-mip at sampler time.
+            // BGRA -> RGBA with the row flip restored (full-20: logo legible but
+            // upside down without it — the SDK shader's v convention expects GL
+            // row order, bottom-up, unlike the Vulkan upload). Present/readback
+            // flips are separate: they compensate the FBO row order, so this is
+            // not a double flip. NPOT levels keep clamp/no-mip at sampler time.
             std::vector<uint8_t> rgba(size_t(w) * h * 4);
             bool opaque = true;
             for (uint32_t y = 0; y < h; y++)
                 for (uint32_t x = 0; x < w; x++) {
                     const uint8_t* c = rows + size_t(y) * row_pitch + size_t(x) * 4;
-                    uint8_t* o = &rgba[(size_t(y) * w + x) * 4];
+                    uint8_t* o = &rgba[(size_t(h - 1 - y) * w + x) * 4];  // flip to GL row order
                     o[0] = c[2]; o[1] = c[1]; o[2] = c[0]; o[3] = c[3];
                     opaque &= c[3] == 255;
                 }
