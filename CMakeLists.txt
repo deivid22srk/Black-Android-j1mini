@@ -204,19 +204,19 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
             message(STATUS "J1 mini: SDK memory.h guest-rotation patch already applied")
         else()
             string(REPLACE "constexpr uint32_t kUserHigh = 0x7FFE0000;"
-                "constexpr uint32_t kUserHigh = 0x0FFE0000;  // BLACK_J1MINI_GUEST_ROTATION: user heap capped inside the low window"
+                "constexpr uint32_t kUserHigh = 0x07FE0000;  // BLACK_J1MINI_GUEST_ROTATION: user heap capped inside the low window"
                 _mem_h_src "${_mem_h_src}")
             string(REPLACE "constexpr uint32_t kSystemBase = 0xB0000000;"
-                "constexpr uint32_t kSystemBase = 0x10000000;  // BLACK_J1MINI_GUEST_ROTATION: moved into the low window"
+                "constexpr uint32_t kSystemBase = 0x08000000;  // BLACK_J1MINI_GUEST_ROTATION: moved into the low window"
                 _mem_h_src "${_mem_h_src}")
             string(REPLACE "constexpr uint32_t kSystemSize = 0x10000000;"
-                "constexpr uint32_t kSystemSize = 0x04000000;"
+                "constexpr uint32_t kSystemSize = 0x02000000;"
                 _mem_h_src "${_mem_h_src}")
             string(REPLACE "constexpr uint32_t kStackBase = 0xD0000000;"
-                "constexpr uint32_t kStackBase = 0x14000000;  // BLACK_J1MINI_GUEST_ROTATION: moved into the low window"
+                "constexpr uint32_t kStackBase = 0x0A000000;  // BLACK_J1MINI_GUEST_ROTATION: moved into the low window"
                 _mem_h_src "${_mem_h_src}")
             string(REPLACE "constexpr uint32_t kStackSize = 0x10000000;"
-                "constexpr uint32_t kStackSize = 0x04000000;"
+                "constexpr uint32_t kStackSize = 0x02000000;"
                 _mem_h_src "${_mem_h_src}")
             file(WRITE ${_mem_h} "${_mem_h_src}")
             message(STATUS "J1 mini: patched SDK memory.h ranges for arm32 guest rotation")
@@ -235,22 +235,48 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
 [==[    // BLACK_J1MINI_GUEST_ROTATION: no 4 GB window exists in a 32-bit process; base + (uint32_t)va
     // wraps, so reserve only the used guest ranges at rotated host addresses. Exact-address
     // check per window (hint + verify, never MAP_FIXED over host mappings); try candidate bases.
+    // Low window is 192 MB (image + 128 MB user heap + 32 MB system + 32 MB stacks; the Xbox has
+    // 64 MB total RAM, so this is already generous) -- v1's 384 MB window plus a memfd fallback
+    // that could not create its file inside the app sandbox failed on the J1 with no candidate
+    // ever logged. Every step below logs, so the next failure names its cause.
     (void)size;
-    const struct { uint32_t guest, bytes; } windows[] = {
-        {0, 0x18000000u}, {kContiguousBase, kPhysicalSize}, {kWriteCombineBase, kPhysicalSize}};
+    const struct { uint32_t guest, bytes; const char* name; } windows[] = {
+        {0, 0x0C000000u, "low"}, {kContiguousBase, kPhysicalSize, "contiguous"},
+        {kWriteCombineBase, kPhysicalSize, "write-combine"}};
+    {   // largest free VA hole, for the log: tells us what could ever fit
+        FILE* maps = fopen("/proc/self/maps", "r");
+        if (maps) {
+            char line[512]; uint32_t prev_end = 0, best = 0, best_at = 0;
+            while (fgets(line, sizeof line, maps)) {
+                unsigned lo, hi;
+                if (sscanf(line, "%x-%x", &lo, &hi) == 2) {
+                    if (lo > prev_end && lo - prev_end > best) { best = lo - prev_end; best_at = prev_end; }
+                    if (hi > prev_end) prev_end = hi;
+                }
+            }
+            fclose(maps);
+            LOGI("memory: largest free VA hole %u MB at 0x%08X (maps end 0x%08X)",
+                 best >> 20, best_at, prev_end);
+        }
+    }
     int fd = memfd_create("ram", 0);
-    if (fd >= 0 && ftruncate(fd, kPhysicalSize)) { close(fd); fd = -1; }
-    for (uint32_t cand : {0x18000000u, 0x20000000u, 0x28000000u, 0x10000000u, 0x30000000u,
-                          0x38000000u, 0x14000000u, 0x1C000000u, 0x24000000u, 0x2C000000u,
-                          0x34000000u, 0x3C000000u}) {
-        if (fd < 0) break;
+    if (fd < 0)
+        LOGE("memory: memfd_create/fallback failed: %s (errno %d)", strerror(errno), errno);
+    else if (ftruncate(fd, kPhysicalSize)) {
+        LOGE("memory: ftruncate ram fd failed: %s (errno %d)", strerror(errno), errno);
+        close(fd); fd = -1;
+    }
+    for (uint32_t cand = 0x10000000u; fd >= 0 && cand <= 0x38000000u; cand += 0x02000000u) {
         void* got[3] = {};
         bool ok = true;
         for (int i = 0; i < 3 && ok; i++) {
             void* want = reinterpret_cast<void*>(uintptr_t(cand + windows[i].guest));
+            errno = 0;
             void* p = mmap(want, windows[i].bytes, PROT_NONE,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             if (p != want) {
+                LOGI("memory: base 0x%08X rejected: %s window want %p got %p errno %d (%s)",
+                     cand, windows[i].name, want, p == MAP_FAILED ? nullptr : p, errno, strerror(errno));
                 if (p != MAP_FAILED) munmap(p, windows[i].bytes);
                 ok = false;
             } else {
@@ -259,11 +285,16 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
         }
         if (ok) {
             uint8_t* b = reinterpret_cast<uint8_t*>(uintptr_t(cand));
+            errno = 0;
             ok = mmap(b + kContiguousBase, kPhysicalSize, PROT_READ | PROT_WRITE,
                       MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED &&
                  mmap(b + kWriteCombineBase, kPhysicalSize, PROT_READ | PROT_WRITE,
                       MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
-            if (ok) g_base = b;
+            if (!ok)
+                LOGE("memory: base 0x%08X physical alias mmap failed: %s (errno %d)",
+                     cand, strerror(errno), errno);
+            else
+                g_base = b;
         }
         if (g_base) break;
         for (int i = 0; i < 3; i++)
@@ -271,11 +302,13 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
     }
     if (fd >= 0) close(fd);]==]
                 _mem_cpp_src "${_mem_cpp_src}")
+            string(REPLACE "#include <cstring>" "#include <cerrno>\n#include <cstdio>\n#include <cstring>  // BLACK_J1MINI_GUEST_ROTATION diagnostics"
+                _mem_cpp_src "${_mem_cpp_src}")
             string(REPLACE [==[bool Commit(uint32_t va, uint32_t size) {
     if (!size || InPhysical(va)) return true;]==]
 [==[static bool InWindows(uint32_t va, uint32_t size) {  // BLACK_J1MINI_GUEST_ROTATION guard
     uint64_t end = uint64_t(va) + size;
-    return end <= 0x18000000ull || (va >= kContiguousBase && end <= uint64_t(kContiguousBase) + kPhysicalSize) ||
+    return end <= 0x0C000000ull || (va >= kContiguousBase && end <= uint64_t(kContiguousBase) + kPhysicalSize) ||
            (va >= kWriteCombineBase && end <= uint64_t(kWriteCombineBase) + kPhysicalSize);
 }
 
