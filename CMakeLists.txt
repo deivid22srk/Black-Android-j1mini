@@ -251,6 +251,8 @@ target_include_directories(main SYSTEM PRIVATE ${imgui_SOURCE_DIR})
 # toml++ headers explicitly: the OBJECT probe never links tomlplusplus::tomlplusplus (link block
 # below is SHARED-only), so its INTERFACE include dir never reached game_info.cpp (run 10)
 target_include_directories(main SYSTEM PRIVATE ${tomlplusplus_SOURCE_DIR}/include)
+# SDL3 headers explicitly, same reason: probe OBJECT never links SDL3::SDL3 (run 11: menu.cpp SDL3/SDL.h not found)
+target_include_directories(main SYSTEM PRIVATE ${SDL_DIR}/include)
 if(BLACK_GLES2)
     # the host's own switch (native/main.cpp's OpenGL window) and ImGui's ES2 mode; without these the
     # full armeabi-v7a build created a Vulkan window for a GLES2 backend
