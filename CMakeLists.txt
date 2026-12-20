@@ -248,6 +248,9 @@ endif()
 target_include_directories(main PRIVATE ${NATIVE}/compat ${SDK}/harness/compat ${NATIVE} ${GAME} ${SDK}/runtime ${GEN}
                            ${CMAKE_CURRENT_BINARY_DIR} ${glslang_SOURCE_DIR})
 target_include_directories(main SYSTEM PRIVATE ${imgui_SOURCE_DIR})
+# toml++ headers explicitly: the OBJECT probe never links tomlplusplus::tomlplusplus (link block
+# below is SHARED-only), so its INTERFACE include dir never reached game_info.cpp (run 10)
+target_include_directories(main SYSTEM PRIVATE ${tomlplusplus_SOURCE_DIR}/include)
 if(BLACK_GLES2)
     # the host's own switch (native/main.cpp's OpenGL window) and ImGui's ES2 mode; without these the
     # full armeabi-v7a build created a Vulkan window for a GLES2 backend
