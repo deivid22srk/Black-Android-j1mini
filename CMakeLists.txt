@@ -183,6 +183,125 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
     endif()
 endif()
 
+# Guest memory on arm32 (M4 wall, real log on the J1: "could not reserve the 4 GB guest space").
+# The SDK reserves a 4 GB PROT_NONE window and accesses guest memory as base + (uint32_t)va
+# (x86_ops.h X86_MEM*, kernel::HostPtr), which cannot exist in a 32-bit process. But that same
+# arithmetic wraps modulo 2^32, so a chosen base ROTATES the guest space inside the host space:
+# only the guest ranges actually used need host windows at (base + va) mod 2^32. Those are the
+# low window (image + user heap + system pool + stacks, capped/moved below: 0..0x18000000), the
+# contiguous physical window 0x80000000+64MB and its write-combine alias 0xF0000000+64MB (same
+# memfd backing, as upstream). Init tries candidate bases, reserving each window PROT_NONE with
+# an exact-address check (mmap hint + verify, never MAP_FIXED over existing mappings), so a
+# candidate colliding with host libs/heap/stack is rejected safely and the next is tried.
+# Commit/Decommit refuse ranges outside the windows instead of mprotect-ing host memory.
+# Guest VAs outside the windows fault at unmapped host addresses -- diagnosable, never silent.
+if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
+    set(_mem_h ${SDK}/runtime/kernel/memory.h)
+    set(_mem_cpp ${SDK}/runtime/kernel/memory.cpp)
+    if(EXISTS ${_mem_h} AND EXISTS ${_mem_cpp})
+        file(READ ${_mem_h} _mem_h_src)
+        if(_mem_h_src MATCHES "BLACK_J1MINI_GUEST_ROTATION")
+            message(STATUS "J1 mini: SDK memory.h guest-rotation patch already applied")
+        else()
+            string(REPLACE "constexpr uint32_t kUserHigh = 0x7FFE0000;"
+                "constexpr uint32_t kUserHigh = 0x0FFE0000;  // BLACK_J1MINI_GUEST_ROTATION: user heap capped inside the low window"
+                _mem_h_src "${_mem_h_src}")
+            string(REPLACE "constexpr uint32_t kSystemBase = 0xB0000000;"
+                "constexpr uint32_t kSystemBase = 0x10000000;  // BLACK_J1MINI_GUEST_ROTATION: moved into the low window"
+                _mem_h_src "${_mem_h_src}")
+            string(REPLACE "constexpr uint32_t kSystemSize = 0x10000000;"
+                "constexpr uint32_t kSystemSize = 0x04000000;"
+                _mem_h_src "${_mem_h_src}")
+            string(REPLACE "constexpr uint32_t kStackBase = 0xD0000000;"
+                "constexpr uint32_t kStackBase = 0x14000000;  // BLACK_J1MINI_GUEST_ROTATION: moved into the low window"
+                _mem_h_src "${_mem_h_src}")
+            string(REPLACE "constexpr uint32_t kStackSize = 0x10000000;"
+                "constexpr uint32_t kStackSize = 0x04000000;"
+                _mem_h_src "${_mem_h_src}")
+            file(WRITE ${_mem_h} "${_mem_h_src}")
+            message(STATUS "J1 mini: patched SDK memory.h ranges for arm32 guest rotation")
+        endif()
+        file(READ ${_mem_cpp} _mem_cpp_src)
+        if(_mem_cpp_src MATCHES "BLACK_J1MINI_GUEST_ROTATION")
+            message(STATUS "J1 mini: SDK memory.cpp guest-rotation patch already applied")
+        elseif(_mem_cpp_src MATCHES "could not reserve the 4 GB guest space")
+            string(REPLACE [==[    void* p = mmap(reinterpret_cast<void*>(0x100000000ull), size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    g_base = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+    int fd = g_base ? memfd_create("ram", 0) : -1;
+    if (fd < 0 || ftruncate(fd, kPhysicalSize) ||
+        mmap(g_base + kContiguousBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED ||
+        mmap(g_base + kWriteCombineBase, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED)
+        g_base = nullptr;]==]
+[==[    // BLACK_J1MINI_GUEST_ROTATION: no 4 GB window exists in a 32-bit process; base + (uint32_t)va
+    // wraps, so reserve only the used guest ranges at rotated host addresses. Exact-address
+    // check per window (hint + verify, never MAP_FIXED over host mappings); try candidate bases.
+    (void)size;
+    const struct { uint32_t guest, bytes; } windows[] = {
+        {0, 0x18000000u}, {kContiguousBase, kPhysicalSize}, {kWriteCombineBase, kPhysicalSize}};
+    int fd = memfd_create("ram", 0);
+    if (fd >= 0 && ftruncate(fd, kPhysicalSize)) { close(fd); fd = -1; }
+    for (uint32_t cand : {0x18000000u, 0x20000000u, 0x28000000u, 0x10000000u, 0x30000000u,
+                          0x38000000u, 0x14000000u, 0x1C000000u, 0x24000000u, 0x2C000000u,
+                          0x34000000u, 0x3C000000u}) {
+        if (fd < 0) break;
+        void* got[3] = {};
+        bool ok = true;
+        for (int i = 0; i < 3 && ok; i++) {
+            void* want = reinterpret_cast<void*>(uintptr_t(cand + windows[i].guest));
+            void* p = mmap(want, windows[i].bytes, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p != want) {
+                if (p != MAP_FAILED) munmap(p, windows[i].bytes);
+                ok = false;
+            } else {
+                got[i] = p;
+            }
+        }
+        if (ok) {
+            uint8_t* b = reinterpret_cast<uint8_t*>(uintptr_t(cand));
+            ok = mmap(b + kContiguousBase, kPhysicalSize, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED &&
+                 mmap(b + kWriteCombineBase, kPhysicalSize, PROT_READ | PROT_WRITE,
+                      MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED;
+            if (ok) g_base = b;
+        }
+        if (g_base) break;
+        for (int i = 0; i < 3; i++)
+            if (got[i]) munmap(got[i], windows[i].bytes);
+    }
+    if (fd >= 0) close(fd);]==]
+                _mem_cpp_src "${_mem_cpp_src}")
+            string(REPLACE [==[bool Commit(uint32_t va, uint32_t size) {
+    if (!size || InPhysical(va)) return true;]==]
+[==[static bool InWindows(uint32_t va, uint32_t size) {  // BLACK_J1MINI_GUEST_ROTATION guard
+    uint64_t end = uint64_t(va) + size;
+    return end <= 0x18000000ull || (va >= kContiguousBase && end <= uint64_t(kContiguousBase) + kPhysicalSize) ||
+           (va >= kWriteCombineBase && end <= uint64_t(kWriteCombineBase) + kPhysicalSize);
+}
+
+bool Commit(uint32_t va, uint32_t size) {
+    if (!size || InPhysical(va)) return true;
+    if (!InWindows(va, size)) {
+        LOGE("memory: commit %08X+%X outside the arm32 guest windows, refused", va, size);
+        return false;
+    }]==]
+                _mem_cpp_src "${_mem_cpp_src}")
+            string(REPLACE [==[void Decommit(uint32_t va, uint32_t size) {
+    if (InPhysical(va)) return;]==]
+[==[void Decommit(uint32_t va, uint32_t size) {
+    if (InPhysical(va) || !InWindows(va, size)) return;  // BLACK_J1MINI_GUEST_ROTATION guard]==]
+                _mem_cpp_src "${_mem_cpp_src}")
+            file(WRITE ${_mem_cpp} "${_mem_cpp_src}")
+            message(STATUS "J1 mini: patched SDK memory.cpp guest rotation for arm32")
+        else()
+            message(WARNING "J1 mini: SDK memory.cpp has no known 4 GB reserve pattern to patch; "
+                            "arm32 guest memory will fail at Init. Inspect ${_mem_cpp}.")
+        endif()
+    else()
+        message(WARNING "J1 mini: SDK memory.h/memory.cpp not found; guest-rotation patch skipped")
+    endif()
+endif()
+
 if(BLACK_HAVE_GAME)
     file(STRINGS ${REPO}/config/game.toml GAME_PARTITIONS REGEX "^partitions *=")
     string(REGEX MATCH "[0-9]+" GAME_PARTITIONS "${GAME_PARTITIONS}")
