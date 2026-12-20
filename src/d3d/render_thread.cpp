@@ -4,11 +4,14 @@
 // and locks wait for that.
 #include <arm_neon.h>
 #if defined(__ARM_NEON) && !defined(__aarch64__)
-// vmaxvq_u8 e intrinsico AArch64; em armv7 NEON reduz com vpmax (run 12)
+// vmaxvq_u8 e intrinsico AArch64; em armv7 NEON reduz com vpmax + vext (full-12: vpmax(r,r)
+// nao reduz nada, so as lanes 0/8 eram comparadas e o delta de State perdia streams/vs_handle,
+// fazendo todo Assemble falhar por CollectRegs=0)
 static inline uint8_t vmaxvq_u8(uint8x16_t v) {
     uint8x8_t r = vpmax_u8(vget_low_u8(v), vget_high_u8(v));
-    r = vpmax_u8(r, r);
-    r = vpmax_u8(r, r);
+    r = vpmax_u8(r, vext_u8(r, r, 4));
+    r = vpmax_u8(r, vext_u8(r, r, 2));
+    r = vpmax_u8(r, vext_u8(r, r, 1));
     return vget_lane_u8(r, 0);
 }
 #endif
