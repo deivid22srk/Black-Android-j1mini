@@ -586,6 +586,9 @@ private:
     bool gamma_ = false;
     uint64_t presents_ = 0;
     uint64_t clears_ = 0, draws_ = 0, copies_ = 0, present_calls_ = 0, makecurrent_fails_ = 0;
+    // M4: where Draw calls die before reaching a target (full-11: draws counted, target draws 0)
+    uint64_t skip_depthcopy_ = 0, skip_assemble_ = 0, skip_notarget_ = 0, skip_glow_ = 0,
+             skip_noprog_ = 0, skip_ring_ = 0, reached_gl_ = 0;
     std::chrono::steady_clock::time_point diag_t_ = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point last_swap_ = std::chrono::steady_clock::now();
     uint64_t diag_presents_ = 0, diag_clears_ = 0, diag_draws_ = 0, diag_copies_ = 0;
@@ -1233,14 +1236,26 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (!MakeCurrent()) return;
     if (++draws_ == 1) LOGI("gles2: first Draw prim %u count %u", prim, count);
     MaybeDiag();
-    if (DepthCopy(s)) return;
+    if (draws_ <= 8)
+        LOGI("gles2: draw#%llu prim %u start %u count %u idx %p rt_hdr %08X rt_data %08X zs_hdr %08X "
+             "vp %.0f,%.0f %.0fx%.0f cw %08X blend %u/%u cull %X vs_handle %08X",
+             (unsigned long long)draws_, prim, start, count, (const void*)indices, s.rt.header, s.rt.data,
+             s.zs.header, s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h,
+             SimpleState(s, kMColorWriteEnable), SimpleState(s, kMBlendEnable),
+             SimpleState(s, kMDestBlend), s.rs[kRsCullMode], s.vs_handle);
+    if (DepthCopy(s)) { skip_depthcopy_++; return; }
     Assembled& a = asm_;
-    if (!Assemble(s, prim, start, count, indices, a)) return;
+    if (!Assemble(s, prim, start, count, indices, a)) {
+        skip_assemble_++;
+        LOG_FIRST(8, "gles2: Assemble failed prim %u start %u count %u idx %p", prim, start, count,
+                  (const void*)indices);
+        return;
+    }
 
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
     if (rt && ds && (rt->w != ds->w || rt->h != ds->h)) ds = nullptr;
-    if (!rt && !ds) return;
+    if (!rt && !ds) { skip_notarget_++; LOG_FIRST(8, "gles2: Draw no target rt_hdr %08X zs_hdr %08X", s.rt.header, s.zs.header); return; }
     if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
     draw_rt_ = rt;
     draw_ds_ = ds;
@@ -1255,12 +1270,14 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         // the glow composite skip of the Vulkan backend, kept so bloom-off means the same picture
         for (int i = 0; i < 4; i++)
             if (stages.gw[i] && rt && stages.gw[i] * 2 <= rt->gw && SimpleState(s, kMBlendEnable) &&
-                SimpleState(s, kMDestBlend) == 1)
+                SimpleState(s, kMDestBlend) == 1) {
+                skip_glow_++;
                 return;
+            }
     }
     sh.pkey = Hash(&stages.info, sizeof(stages.info));
     GlProgram* prog = EnsureProgram(s, a, sh, stages);
-    if (!prog || !*prog) return;
+    if (!prog || !*prog) { skip_noprog_++; LOG_FIRST(8, "gles2: Draw no program fallback %u", fallback_prog_.prog); return; }
 
     GuestExtent size;
     SurfaceSize(rt ? s.rt : s.zs, size.w, size.h);
@@ -1322,6 +1339,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (need > kUploadSize) {
         static bool logged = false;
         if (!logged) { logged = true; LOGW("gles2: draw needs %u vertex bytes, ring is %u; skipped", need, kUploadSize); }
+        skip_ring_++;
         return;
     }
     if (dyn_at_ + need > kUploadSize) {
@@ -1352,6 +1370,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
                               GLsizei(b.stride),
                               reinterpret_cast<const void*>(uintptr_t(voff[e.buffer] + e.offset)));
     }
+    reached_gl_++;
     if (a.index_count) {
         uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dyn_ibo_);
@@ -1710,6 +1729,11 @@ void Gles2Backend::MaybeDiag() {
          (unsigned long long)makecurrent_fails_, fps_, targets_.size(),
          (presents_ - diag_presents_) / el, (clears_ - diag_clears_) / el,
          (draws_ - diag_draws_) / el, (copies_ - diag_copies_) / el);
+    LOGI("gles2: draw skips depthcopy %llu assemble %llu notarget %llu glow %llu noprog %llu ring %llu reached_gl %llu",
+         (unsigned long long)skip_depthcopy_, (unsigned long long)skip_assemble_,
+         (unsigned long long)skip_notarget_, (unsigned long long)skip_glow_,
+         (unsigned long long)skip_noprog_, (unsigned long long)skip_ring_,
+         (unsigned long long)reached_gl_);
     diag_presents_ = presents_;
     diag_clears_ = clears_;
     diag_draws_ = draws_;
