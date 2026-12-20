@@ -355,7 +355,15 @@ int main(int, char**) {
     app::LogSystem();
 
     std::string title = Utf8(app::kGame.title);
+#ifdef BLACK_GLES2
+    // J1 mini: Mali-400, OpenGL ES 2.0 context instead of a Vulkan surface (backend is milestone M2)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    g_window = SDL_CreateWindow(title.c_str(), 0, 0, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+#else
     g_window = SDL_CreateWindow(title.c_str(), 0, 0, SDL_WINDOW_FULLSCREEN | SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+#endif
     if (!g_window) {
         LOGE("app: no window: %s", SDL_GetError());
         return 1;
