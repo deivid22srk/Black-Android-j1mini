@@ -644,6 +644,7 @@ bool Gles2Backend::CreateFixedObjects() {
 }
 
 bool Gles2Backend::Init(uint32_t width, uint32_t height) {
+    LOGI("gles2: Init %ux%u", width, height);
     guest_w_ = width;
     guest_h_ = height;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -1617,10 +1618,10 @@ void Gles2Backend::Present(const Surface& front) {
     auto diag_now = std::chrono::steady_clock::now();
     if (std::chrono::duration<double>(diag_now - diag_t_).count() >= 5.0) {
         diag_t_ = diag_now;
-        LOGI("gles2: presents %llu/%llu clears %llu draws %llu copies %llu makecurrent_fails %llu fps %.1f",
+        LOGI("gles2: presents %llu/%llu clears %llu draws %llu copies %llu makecurrent_fails %llu fps %.1f targets %zu",
              (unsigned long long)presents_, (unsigned long long)present_calls_, (unsigned long long)clears_,
              (unsigned long long)draws_, (unsigned long long)copies_,
-             (unsigned long long)makecurrent_fails_, fps_);
+             (unsigned long long)makecurrent_fails_, fps_, targets_.size());
     }
 }
 
@@ -1637,6 +1638,7 @@ Gles2Backend* g_gles2 = nullptr;
 }  // namespace
 
 std::unique_ptr<Backend> CreateBackend() {
+    LOGI("gles2: CreateBackend");
     auto backend = std::make_unique<Gles2Backend>();
     g_gles2 = backend.get();
     return backend;
