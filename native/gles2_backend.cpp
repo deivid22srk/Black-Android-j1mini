@@ -450,8 +450,17 @@ std::string SpirvToGlslEs(const std::vector<uint32_t>& spirv, bool vertex) {
         // prune the flattened cbuffers: DC is only indexed by constants, VC may be dynamic.
         // Declared-but-unused 131+192 vec4 would blow the fragment uniform budget on paper.
         for (const char* buf : {"DC", "VC"}) {
-            std::string decl = std::string("uniform vec4 ") + buf + "[";
-            size_t at = glsl.find(decl);
+            // FS decls carry a precision qualifier ("uniform mediump vec4 DC[131]") after the
+            // highp->mediump rewrite; searching only "uniform vec4" missed them, so the FS
+            // cbuffer was never pruned and harmonization saw -1 (full-16 L0010 again)
+            std::string decl;
+            size_t at = std::string::npos;
+            for (const char* q : {"uniform vec4 ", "uniform mediump vec4 ", "uniform highp vec4 ",
+                                  "uniform lowp vec4 "}) {
+                decl = std::string(q) + buf + "[";
+                at = glsl.find(decl);
+                if (at != std::string::npos) break;
+            }
             if (at == std::string::npos) continue;
             size_t close = glsl.find("];", at);
             if (close == std::string::npos) continue;
@@ -471,8 +480,8 @@ std::string SpirvToGlslEs(const std::vector<uint32_t>& spirv, bool vertex) {
                 size_t line_end = glsl.find('\n', close);
                 glsl.erase(at, (line_end == std::string::npos ? glsl.size() : line_end + 1) - at);
             } else if (!dynamic) {
-                char shrunk[64];
-                std::snprintf(shrunk, sizeof(shrunk), "uniform vec4 %s[%d];", buf, max_idx + 1);
+                char shrunk[80];
+                std::snprintf(shrunk, sizeof(shrunk), "%s%d];", decl.c_str(), max_idx + 1);
                 glsl.replace(at, close + 2 - at, shrunk);
             }
         }
@@ -1508,20 +1517,37 @@ void Gles2Backend::ApplySampler(const State& s, int i, const DrawTextures& stage
 // FS end up declaring the same uniform array at different sizes and the Mali linker rejects the
 // program (full-15: "L0010 Uniform 'DC' differ on array size", both menu programs, magenta stayed).
 // Grow both declarations to the larger size before linking; upload already sends min(size, source).
+// FS declarations carry a precision qualifier ("uniform mediump vec4 DC[131]"); a plain
+// "uniform vec4" search misses them and reads -1 (full-16: DC 2/-1, L0010 again). A stage
+// that truly does not declare the array (VC in the FS) needs no harmonization: the Mali
+// linker only rejects two declarations of different sizes, and injecting an unused
+// VC[192] into the FS would blow its uniform budget for nothing.
+size_t FindUniformArray(const std::string& src, const char* name, std::string* decl_out) {
+    for (const char* q : {"uniform vec4 ", "uniform mediump vec4 ", "uniform highp vec4 ",
+                          "uniform lowp vec4 "}) {
+        std::string decl = std::string(q) + name + "[";
+        size_t at = src.find(decl);
+        if (at != std::string::npos) {
+            if (decl_out) *decl_out = decl;
+            return at;
+        }
+    }
+    return std::string::npos;
+}
 int UniformArraySize(const std::string& src, const char* name) {
-    std::string decl = std::string("uniform vec4 ") + name + "[";
-    size_t at = src.find(decl);
+    std::string decl;
+    size_t at = FindUniformArray(src, name, &decl);
     if (at == std::string::npos) return -1;
     return std::atoi(src.c_str() + at + decl.size());
 }
 void SetUniformArraySize(std::string& src, const char* name, int size) {
-    std::string decl = std::string("uniform vec4 ") + name + "[";
-    size_t at = src.find(decl);
+    std::string decl;
+    size_t at = FindUniformArray(src, name, &decl);
     if (at == std::string::npos) return;
     size_t close = src.find("];", at);
     if (close == std::string::npos) return;
-    char buf[64];
-    std::snprintf(buf, sizeof(buf), "uniform vec4 %s[%d]", name, size);
+    char buf[80];
+    std::snprintf(buf, sizeof(buf), "%s%d]", decl.c_str(), size);
     src.replace(at, close - at, buf);
 }
 void HarmonizeUniformArrays(std::string& vs, std::string& fs) {
