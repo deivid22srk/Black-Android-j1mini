@@ -18,7 +18,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/syscall.h>
+#include <android/log.h>
 
 inline int memfd_create(const char* name, unsigned int flags) {
     int fd = int(syscall(__NR_memfd_create, name, flags));
@@ -26,20 +28,33 @@ inline int memfd_create(const char* name, unsigned int flags) {
     int saved = errno;
     if (saved != ENOSYS && saved != EINVAL) return -1;  // a real error, not a missing syscall
     const int cloexec = (flags & 1u /* MFD_CLOEXEC */) ? O_CLOEXEC : 0;
-    const char* dirs[] = {getenv("TMPDIR"), "/data/local/tmp", "."};
+    // M4 diagnosis: TMPDIR is usually unset in an Android app process and /data/local/tmp + "." are
+    // outside the app sandbox (SELinux denies both), so the first fallback list could never succeed
+    // in the real app -- fd<0 aborted guest Init before any rotation candidate was tried. The app's
+    // own cache/files dirs are writable; O_TMPFILE there keeps memfd semantics.
+    const char* dirs[] = {getenv("TMPDIR"), getenv("HOME"),
+                          "/data/user/0/com.racas.black/cache", "/data/data/com.racas.black/cache",
+                          "/data/user/0/com.racas.black/files", "/data/data/com.racas.black/files",
+                          "/storage/emulated/0/Android/data/com.racas.black/files",
+                          "/data/local/tmp", "."};
     for (const char* dir : dirs) {
         if (!dir || !*dir) continue;
 #ifdef O_TMPFILE
         fd = open(dir, O_TMPFILE | O_RDWR | cloexec, 0600);
-        if (fd >= 0) return fd;
+        if (fd >= 0) {
+            __android_log_print(ANDROID_LOG_INFO, "BLACK", "memory: memfd fallback O_TMPFILE in %s", dir);
+            return fd;
+        }
 #endif
         char path[256];
         snprintf(path, sizeof(path), "%s/.black-guest-%ld", dir, long(getpid()));
         fd = open(path, O_CREAT | O_EXCL | O_RDWR | cloexec, 0600);
         if (fd >= 0) {
             unlink(path);  // anonymous from here on, like a memfd
+            __android_log_print(ANDROID_LOG_INFO, "BLACK", "memory: memfd fallback unlinked file in %s", dir);
             return fd;
         }
+        __android_log_print(ANDROID_LOG_WARN, "BLACK", "memory: memfd fallback failed in %s: %s", dir, strerror(errno));
     }
     errno = saved;
     return -1;
