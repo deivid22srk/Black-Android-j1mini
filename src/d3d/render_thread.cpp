@@ -16,6 +16,7 @@ static inline uint8_t vmaxvq_u8(uint8x16_t v) {
 }
 #endif
 #include <pthread.h>
+#include <android/log.h>
 
 #include <algorithm>
 #include <chrono>
@@ -166,7 +167,7 @@ public:
         Use(s.zs.header);
         Written(s.rt);
         if (cur_->cmds.size() >= kBatchCommands) Submit();
-        g_perf_capture_ns += Ns(t);
+        { uint64_t ns = Ns(t); g_perf_capture_ns += ns; diag_capture_ns_ += ns; }
     }
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
@@ -187,7 +188,7 @@ public:
         Use(s.rt.header);
         Use(s.zs.header);
         if (flags & kClearTarget) Written(s.rt);
-        g_perf_capture_ns += Ns(t);
+        { uint64_t ns = Ns(t); g_perf_capture_ns += ns; diag_capture_ns_ += ns; }
     }
 
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
@@ -206,18 +207,37 @@ public:
         Use(src.header);
         Use(dst.header);
         Written(dst);
-        g_perf_capture_ns += Ns(t);
+        { uint64_t ns = Ns(t); g_perf_capture_ns += ns; diag_capture_ns_ += ns; }
     }
 
     void Present(const Surface& front) override {
         auto t = Clock::now();
+        diag_frames_++;
+        double el = std::chrono::duration<double>(t - diag_t_).count();
+        if (el >= 5.0 && diag_frames_ > 1) {
+            double f = double(diag_frames_);
+            __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                "render: title ms/frame capture %.2f wait %.2f (readback %.2f resource %.2f "
+                "fence %.2f flush %.2f copy %.2f frame %.2f) waits/frame %.2f frames %llu",
+                diag_capture_ns_ / 1e6 / f,
+                (diag_wait_ns_[0] + diag_wait_ns_[1] + diag_wait_ns_[2] + diag_wait_ns_[3] +
+                 diag_wait_ns_[4] + diag_wait_ns_[5]) / 1e6 / f,
+                diag_wait_ns_[0] / 1e6 / f, diag_wait_ns_[1] / 1e6 / f, diag_wait_ns_[2] / 1e6 / f,
+                diag_wait_ns_[3] / 1e6 / f, diag_wait_ns_[4] / 1e6 / f, diag_wait_ns_[5] / 1e6 / f,
+                diag_waits_ / f, (unsigned long long)diag_frames_);
+            diag_t_ = t;
+            diag_frames_ = 0;
+            diag_capture_ns_ = 0;
+            diag_waits_ = 0;
+            for (auto& w : diag_wait_ns_) w = 0;
+        }
         Cmd c{Op::Present};
         c.s1 = front;
         c.s1.header = Header(front.header);
         cur_->cmds.push_back(c);
         Use(front.header);
         uint64_t id = Submit();
-        g_perf_capture_ns += Ns(t);
+        { uint64_t ns = Ns(t); g_perf_capture_ns += ns; diag_capture_ns_ += ns; }
         // the title records one frame while the one before it draws
         Wait(last_present_, WaitFor::Frame, nullptr);
         last_present_ = id;
@@ -426,6 +446,8 @@ private:
         uint64_t ns = Ns(t);
         g_perf_wait_ns += ns;
         g_perf_wait_kind_ns[size_t(kind)] += ns;
+        diag_wait_ns_[size_t(kind)] += ns;
+        diag_waits_++;
         if (why) {
             g_perf_waits++;
             if (diag::Perf()) LOG_FIRST(32, "render thread: the title waited %.2f ms for a %s", ns / 1e6, why);
@@ -516,6 +538,11 @@ private:
     std::unordered_set<uint64_t> logged_;   // perf diagnostic: read-backs named once, by address and kind
     uint64_t next_id_ = 0;
     uint64_t last_present_ = 0;
+    // M5 full-26: where the title's frame goes outside the backend (full-25:
+    // ~190ms/frame, backend draw+present ~17ms). Title thread only.
+    Clock::time_point diag_t_ = Clock::now();
+    uint64_t diag_frames_ = 0, diag_capture_ns_ = 0, diag_waits_ = 0;
+    uint64_t diag_wait_ns_[size_t(WaitFor::Count)] = {};
 
     // the render thread
     State state_;
