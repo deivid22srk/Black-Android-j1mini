@@ -47,6 +47,23 @@
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
+// M4: our instrumentation must not depend on the SDK log filter. In release
+// (NDEBUG) logx::Write drops Info/Warn, and the CMake patch that was meant to
+// lift that silently failed to match in CI (full-8: backend alive, zero
+// gles2: lines). Every log in this file goes straight to logcat instead.
+#undef LOGI
+#undef LOGW
+#undef LOGE
+#undef LOG_FIRST
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "BLACK", __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "BLACK", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "BLACK", __VA_ARGS__)
+#define LOG_FIRST(n, ...)                                                  \
+    do {                                                                   \
+        static std::atomic<int> _c{0};                                     \
+        if (_c.fetch_add(1, std::memory_order_relaxed) < (n)) LOGI(__VA_ARGS__); \
+    } while (0)
+
 namespace gpu {
 
 namespace {
@@ -533,6 +550,7 @@ private:
     void RenderUi(int w, int h);
     void ReleaseOldTextures();
     void ApplySettings();
+    void MaybeDiag();
 
     SDL_GLContext ctx_ = nullptr;
     uint32_t guest_w_ = 640, guest_h_ = 480;
@@ -559,6 +577,8 @@ private:
     uint64_t presents_ = 0;
     uint64_t clears_ = 0, draws_ = 0, copies_ = 0, present_calls_ = 0, makecurrent_fails_ = 0;
     std::chrono::steady_clock::time_point diag_t_ = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point last_swap_ = std::chrono::steady_clock::now();
+    uint64_t diag_presents_ = 0, diag_clears_ = 0, diag_draws_ = 0, diag_copies_ = 0;
     std::atomic<uint64_t> presents_done_{0};
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
@@ -663,7 +683,8 @@ bool Gles2Backend::Init(uint32_t width, uint32_t height) {
         LOGE("gles2: context will not go current: %s", SDL_GetError());
         return false;
     }
-    SDL_GL_SetSwapInterval(1);
+    int swap_rc = SDL_GL_SetSwapInterval(1);
+    LOGI("gles2: SetSwapInterval(1) rc %d, interval now %d", swap_rc, SDL_GL_GetSwapInterval());
     LogLimits();
     if (!CreateFixedObjects()) return false;
     scale_ = std::min(app::RenderScale(guest_h_), kRenderScaleCap);
@@ -1197,6 +1218,7 @@ GLenum GlTopology(const Assembled& a) {
 void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     if (!MakeCurrent()) return;
     if (++draws_ == 1) LOGI("gles2: first Draw prim %u count %u", prim, count);
+    MaybeDiag();
     if (DepthCopy(s)) return;
     Assembled& a = asm_;
     if (!Assemble(s, prim, start, count, indices, a)) return;
@@ -1329,6 +1351,7 @@ void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
                          float z, uint32_t stencil) {
     if (!MakeCurrent()) return;
     if (++clears_ == 1) LOGI("gles2: first Clear flags %u colour %08X", flags, color);
+    MaybeDiag();
     Target* rt = (flags & kClearTarget) ? EnsureTarget(s.rt, false) : nullptr;
     Target* ds = (flags & (kClearZ | kClearStencil)) ? EnsureTarget(s.zs, true) : nullptr;
     if (rt && LatchCpuWrite(*rt)) UploadTarget(*rt, s.rt);
@@ -1377,6 +1400,7 @@ void Gles2Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
                         uint32_t dst_points) {
     if (!MakeCurrent()) return;
     if (++copies_ == 1) LOGI("gles2: first Copy");
+    MaybeDiag();
     Target* src_t = FindTarget(src, false);
     if (!src_t || !src_t->drawn) {
         if (!CopySurfaceMemory(src, dst, count, src_rects, dst_points)) {
@@ -1601,7 +1625,15 @@ void Gles2Backend::Present(const Surface& front) {
                  gamma_, false, true);
         }
         RenderUi(w, h);
+        // honest 60 Hz pacing: the panel is 60 Hz and the title is a 30/60 Hz
+        // Xbox game; if EGL ignores the swap interval (CPU ~200% on the J1
+        // with a black screen, full-8), an unpaced Present spins the render
+        // thread for nothing. Sleep only the remainder of the frame budget.
+        auto frame_deadline = last_swap_ + std::chrono::microseconds(16667);
+        auto pre_swap = std::chrono::steady_clock::now();
+        if (pre_swap < frame_deadline) std::this_thread::sleep_until(frame_deadline);
         SDL_GL_SwapWindow(host::Window());
+        last_swap_ = std::chrono::steady_clock::now();
     }
     presents_++;
     presents_done_.store(presents_);
@@ -1616,14 +1648,29 @@ void Gles2Backend::Present(const Surface& front) {
     }
     dynres::Frame();
     ApplySettings();
-    auto diag_now = std::chrono::steady_clock::now();
-    if (std::chrono::duration<double>(diag_now - diag_t_).count() >= 5.0) {
-        diag_t_ = diag_now;
-        LOGI("gles2: presents %llu/%llu clears %llu draws %llu copies %llu makecurrent_fails %llu fps %.1f targets %zu",
-             (unsigned long long)presents_, (unsigned long long)present_calls_, (unsigned long long)clears_,
-             (unsigned long long)draws_, (unsigned long long)copies_,
-             (unsigned long long)makecurrent_fails_, fps_, targets_.size());
-    }
+    MaybeDiag();
+}
+
+// 5 s heartbeat from whichever op the title is actually driving, so the
+// counters name the black screen even if Present is never reached:
+// presents>0 draws=0 = title not drawing; draws>0 = target/blit/shader path;
+// all zero with only Init = guest stuck before D3D work reaches the backend.
+void Gles2Backend::MaybeDiag() {
+    auto now = std::chrono::steady_clock::now();
+    double el = std::chrono::duration<double>(now - diag_t_).count();
+    if (el < 5.0) return;
+    diag_t_ = now;
+    LOGI("gles2: diag presents %llu/%llu clears %llu draws %llu copies %llu makecurrent_fails %llu "
+         "fps %.1f targets %zu | per-s presents %.1f clears %.1f draws %.1f copies %.1f",
+         (unsigned long long)presents_, (unsigned long long)present_calls_, (unsigned long long)clears_,
+         (unsigned long long)draws_, (unsigned long long)copies_,
+         (unsigned long long)makecurrent_fails_, fps_, targets_.size(),
+         (presents_ - diag_presents_) / el, (clears_ - diag_clears_) / el,
+         (draws_ - diag_draws_) / el, (copies_ - diag_copies_) / el);
+    diag_presents_ = presents_;
+    diag_clears_ = clears_;
+    diag_draws_ = draws_;
+    diag_copies_ = copies_;
 }
 
 // the title runs at most one present ahead; there is no timeline to wait on, so wait for the
