@@ -1547,8 +1547,10 @@ void SetUniformArraySize(std::string& src, const char* name, int size) {
     size_t close = src.find("];", at);
     if (close == std::string::npos) return;
     char buf[80];
-    std::snprintf(buf, sizeof(buf), "%s%d]", decl.c_str(), size);
-    src.replace(at, close - at, buf);
+    // replace through the original "];" too: stopping at close kept it and
+    // produced "DC[24]];" (full-17 shader compile L0001 on both stages)
+    std::snprintf(buf, sizeof(buf), "%s%d];", decl.c_str(), size);
+    src.replace(at, close + 2 - at, buf);
 }
 void HarmonizeUniformArrays(std::string& vs, std::string& fs) {
     for (const char* name : {"DC", "VC"}) {
