@@ -1,6 +1,7 @@
 // Direct3D 8 (XDK 5849) entry points the title calls, implemented on the host renderer.
 // Resource creation, locking and the XG helpers stay recompiled: they only manage memory.
 #include <algorithm>
+#include <android/log.h>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -446,7 +447,17 @@ HLE_STDCALL(D3D_MakeRequestedSpace, 2) {
     return ScratchPush();
 }
 
+// M5 full-26: title-side frame accounting (full-25: ~190ms/frame with the
+// backend at ~17ms; name whether the rest is Swap, vblank sleeps or guest CPU
+// between swaps)
+namespace {
+std::atomic<uint64_t> g_vblank_calls{0};
+std::chrono::steady_clock::time_point g_last_swap{};
+double g_swap_interval_ms = 0, g_swap_body_ms = 0;
+uint64_t g_swap_n = 0;
+}  // namespace
 HLE_STDCALL(D3DDevice_BlockUntilVerticalBlank, 0) {
+    g_vblank_calls++;
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
     return 0;
 }
@@ -560,6 +571,11 @@ void RotateBuffers() {
 }  // namespace
 
 HLE_STDCALL(D3DDevice_Swap, 1) {
+    auto swap_t0 = std::chrono::steady_clock::now();
+    if (g_last_swap.time_since_epoch().count())
+        g_swap_interval_ms +=
+            std::chrono::duration<double, std::milli>(swap_t0 - g_last_swap).count();
+    g_last_swap = swap_t0;
     game::WaitWhileUnfocused();
     app::SplashFirstFrame();
     // handed over from the previous instance: the window opens on the second frame, the first picture with
@@ -589,6 +605,15 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     g_state.rt = SurfaceOf(Dev(kDevRenderTarget));
     uint32_t n = Dev(kDevSwapCount) + 1;
     SetDev(kDevSwapCount, n);
+    g_swap_body_ms +=
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - swap_t0).count();
+    if (++g_swap_n >= 60) {
+        __android_log_print(ANDROID_LOG_INFO, "BLACK",
+            "d3d: swap interval %.1fms body %.2fms vblank/frame %.2f (60 swaps)",
+            g_swap_interval_ms / 60, g_swap_body_ms / 60, g_vblank_calls.exchange(0) / 60.0);
+        g_swap_interval_ms = g_swap_body_ms = 0;
+        g_swap_n = 0;
+    }
     return n;
 }
 
