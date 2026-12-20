@@ -1917,9 +1917,9 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     MaybeDiag();
     if (draws_ <= 8)
         LOGI("gles2: draw#%llu prim %u start %u count %u idx %p rt_hdr %08X rt_data %08X zs_hdr %08X "
-             "vp %.0f,%.0f %.0fx%.0f cw %08X blend %u/%u cull %X vs_handle %08X",
+             "vp %d,%d %dx%d cw %08X blend %u/%u cull %X vs_handle %08X",
              (unsigned long long)draws_, prim, start, count, (const void*)indices, s.rt.header, s.rt.data,
-             s.zs.header, s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h,
+             s.zs.header, int(s.viewport.x), int(s.viewport.y), int(s.viewport.w), int(s.viewport.h),
              SimpleState(s, kMColorWriteEnable), SimpleState(s, kMBlendEnable),
              SimpleState(s, kMDestBlend), s.rs[kRsCullMode], s.vs_handle);
     if (DepthCopy(s)) { skip_depthcopy_++; return; }
@@ -2001,17 +2001,19 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     { ScopedMs t(&t_uniforms_ms_); UploadUniforms(*prog, s, c); }
     if (prog->loc_u_surf >= 0) glUniform2f(prog->loc_u_surf, float(size.w), float(size.h));
     if (draws_ <= 3)
-        LOGI("gles2: draw#%llu prim %u count %u idx %u pretrans %d prog %d rt %08X %ux%u vp %.0f,%.0f %.0fx%.0f cw %08X blend %u cull %X",
+        LOGI("gles2: draw#%llu prim %u count %u idx %u pretrans %d prog %d rt %08X %ux%u vp %d,%d %dx%d cw %08X blend %u cull %X",
              (unsigned long long)draws_, prim, count, a.index_count, int(a.pretransformed), int(sh.prog),
-             rt ? rt->data : 0, size.w, size.h, s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h,
+             rt ? rt->data : 0, size.w, size.h, int(s.viewport.x), int(s.viewport.y), int(s.viewport.w), int(s.viewport.h),
              SimpleState(s, kMColorWriteEnable), SimpleState(s, kMBlendEnable), s.rs[kRsCullMode]);
+    // viewport x/y/w/h are integers: %.0f here read doubles and shifted every
+    // later vararg, so tex0 %s got BlendEnable=1 (full-26 SIGSEGV fault 0x1)
     if (presents_ == sample_frame_) {
         TextureDesc td;
         bool has_td = s.textures[0] && Describe(s.textures[0], td);
-        LOGI("gles2: sample draw prim %u count %u idx %u pretrans %d vp %.0f,%.0f %.0fx%.0f "
+        LOGI("gles2: sample draw prim %u count %u idx %u pretrans %d vp %d,%d %dx%d "
              "blend %u %u/%u cull %X tex0 %s fmt %02X %ux%u lv %u lin %d rt %08X",
-             prim, count, a.index_count, int(a.pretransformed), s.viewport.x, s.viewport.y,
-             s.viewport.w, s.viewport.h, SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend),
+             prim, count, a.index_count, int(a.pretransformed), int(s.viewport.x), int(s.viewport.y),
+             int(s.viewport.w), int(s.viewport.h), SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend),
              SimpleState(s, kMDestBlend), s.rs[kRsCullMode], has_td ? "yes" : "no",
              has_td ? td.format : 0, has_td ? td.width : 0, has_td ? td.height : 0,
              has_td ? td.levels : 0, has_td ? int(td.linear) : 0, rt ? rt->data : 0);
