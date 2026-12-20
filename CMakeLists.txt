@@ -6,6 +6,7 @@
 #   BLACK_STUB=ON          no game code: libmain.so is native/stub_main.cpp only (SDL window + GLES2 triangle).
 #                          Turns itself on when generated/game or the xbe is absent, instead of the upstream
 #                          fatal error, so CI can build an installable APK before any default.xbe exists.
+#   BLACK_FULL_STUB=ON     full SHARED link (host+runtime+GLES2) against stub generated code, no game.
 #   BLACK_COMPILE_ONLY=ON  compile-check the full host + SDK runtime for the target ABI against stub generated
 #                          code (native/stub_generated), as an OBJECT library: no link, nothing runnable.
 # On armeabi-v7a the Vulkan backend is excluded and native/gles2_backend.cpp (milestone M2) provides
@@ -17,6 +18,7 @@ project(black_android LANGUAGES C CXX)
 
 option(BLACK_STUB "Build the no-game stub libmain.so" OFF)
 option(BLACK_COMPILE_ONLY "Compile-check host+runtime objects only, no link" OFF)
+option(BLACK_FULL_STUB "Full host+runtime+GLES2 backend SHARED link against stub generated code (no game)" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -34,7 +36,12 @@ set(BLACK_HAVE_GAME OFF)
 if(EXISTS ${GEN}/x86_func_mapping.cpp AND EXISTS ${XBE})
     set(BLACK_HAVE_GAME ON)
 endif()
-if(NOT BLACK_HAVE_GAME AND NOT BLACK_COMPILE_ONLY AND NOT BLACK_STUB)
+if(BLACK_FULL_STUB)
+    # full link against native/stub_generated: suppress the no-game auto-stub below
+    set(BLACK_STUB OFF)
+    message(STATUS "BLACK_FULL_STUB: linking full host+runtime against stub generated code (no game code)")
+endif()
+if(NOT BLACK_HAVE_GAME AND NOT BLACK_COMPILE_ONLY AND NOT BLACK_STUB AND NOT BLACK_FULL_STUB)
     message(STATUS "No recompiled code (generated/game or assets/default.xbe missing): BLACK_STUB on. "
                    "Put the game in assets/ or iso/ and run build.bat for the full build.")
     set(BLACK_STUB ON)
