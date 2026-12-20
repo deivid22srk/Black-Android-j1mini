@@ -343,7 +343,14 @@ std::string SpecializeOpaque(const std::string& hlsl) {
 
 std::string AdaptHlsl(const std::string& hlsl) {
     std::string s = SpecializeOpaque(hlsl);
-    for (size_t at; (at = s.find("1.#INF")) != std::string::npos;) s.replace(at, 6, "asfloat(0x7F800000u)");
+    // ES 1.00 has no uint->float bitcast: infinity becomes FLT_MAX (rsq(0)/log(0) saturate)
+    for (size_t at; (at = s.find("1.#INF")) != std::string::npos;) s.replace(at, 6, "3.402823466e38");
+    // roundEven is ESSL 300; alphatest's round differs only at the exact .5
+    for (size_t at; (at = s.find("(int)round(a * 255)")) != std::string::npos;)
+        s.replace(at, 20, "(int)floor(a * 255.0 + 0.5)");
+    // textureLod on depth samplers is not legacy ES; implicit LOD is what the console does anyway
+    for (size_t at; (at = s.find("SampleCmpLevelZero")) != std::string::npos;) s.replace(at, 18, "SampleCmp");
+    for (size_t at; (at = s.find("noperspective ")) != std::string::npos;) s.erase(at, 14);
     static const std::regex attr(R"((\n[ \t]*)(\w+ v\d+ : ATTR(\d+);))");
     return std::regex_replace(s, attr, "$1[[vk::location($3)]] $2");
 }
@@ -396,9 +403,14 @@ std::string SpirvToGlslEs(const std::vector<uint32_t>& spirv, bool vertex) {
         for (auto& ubo : resources.uniform_buffers) compiler.flatten_buffer_block(ubo.id);
         compiler.build_combined_image_samplers();
         for (auto& remap : compiler.get_combined_image_samplers()) {
-            uint32_t binding = compiler.get_decoration(remap.image_id, spv::DecorationBinding);
+            // original name is SPIRV_Cross_Combinedtex<N>smp<N>: N is the guest stage
+            std::string orig = compiler.get_name(remap.combined_id);
+            int stage = 0;
+            size_t at = orig.find("tex");
+            if (at != std::string::npos && at + 3 < orig.size() && std::isdigit((unsigned char)orig[at + 3]))
+                stage = orig[at + 3] - '0';
             char name[16];
-            std::snprintf(name, sizeof(name), "tex%u", binding & 3);
+            std::snprintf(name, sizeof(name), "tex%d", stage & 3);
             compiler.set_name(remap.combined_id, name);
         }
         resources = compiler.get_shader_resources();
@@ -417,7 +429,42 @@ std::string SpirvToGlslEs(const std::vector<uint32_t>& spirv, bool vertex) {
             std::snprintf(name, sizeof(name), "var%u", loc);
             compiler.set_name(out.id, name);
         }
-        return compiler.compile();
+        std::string glsl = compiler.compile();
+        // Mali-400 fragment highp is not guaranteed; mediump float types (samplers keep theirs)
+        if (!vertex) {
+            static const std::regex hp(R"(highp (vec|float|mat|int))");
+            glsl = std::regex_replace(glsl, hp, "mediump $1");
+        }
+        // prune the flattened cbuffers: DC is only indexed by constants, VC may be dynamic.
+        // Declared-but-unused 131+192 vec4 would blow the fragment uniform budget on paper.
+        for (const char* buf : {"DC", "VC"}) {
+            std::string decl = std::string("uniform vec4 ") + buf + "[";
+            size_t at = glsl.find(decl);
+            if (at == std::string::npos) continue;
+            size_t close = glsl.find("];", at);
+            if (close == std::string::npos) continue;
+            std::string use = std::string(buf) + "[";
+            int max_idx = -1;
+            bool dynamic = false;
+            for (size_t u = glsl.find(use, close); u != std::string::npos; u = glsl.find(use, u + 1)) {
+                size_t b = u + use.size();
+                if (b < glsl.size() && std::isdigit((unsigned char)glsl[b])) {
+                    int idx = std::atoi(glsl.c_str() + b);
+                    // DC[35] is a vec4; mat4 accesses read DC[35]..DC[38] via constructor args,
+                    // each written out, so the max literal covers the whole matrix
+                    if (idx > max_idx) max_idx = idx;
+                } else dynamic = true;
+            }
+            if (max_idx < 0 && !dynamic) {
+                size_t line_end = glsl.find('\n', close);
+                glsl.erase(at, (line_end == std::string::npos ? glsl.size() : line_end + 1) - at);
+            } else if (!dynamic) {
+                char shrunk[64];
+                std::snprintf(shrunk, sizeof(shrunk), "uniform vec4 %s[%d];", buf, max_idx + 1);
+                glsl.replace(at, close + 2 - at, shrunk);
+            }
+        }
+        return glsl;
     } catch (const std::exception& e) {
         LOG_FIRST(4, "gles2: SPIRV-Cross %s failed: %s", vertex ? "vs" : "ps", e.what());
         return {};
@@ -571,6 +618,7 @@ void FillCombinerConstants(const State& s, DrawConstants& c) {
 // texsize never answers for surf and pc never answers for c.
 
 struct UniformSource { const float* data; int vec4s; bool matrix; };
+static_assert(sizeof(DrawConstants) == 131 * 16, "flattened DC cbuffer layout");
 
 bool NameHasToken(const std::string& name, const char* token) {
     size_t n = std::strlen(token);
@@ -586,6 +634,8 @@ bool NameHasToken(const std::string& name, const char* token) {
 void UploadUniforms(const GlProgram& p, const State& s, const DrawConstants& c) {
     struct Entry { const char* token; UniformSource src; };
     const Entry entries[] = {
+        {"VC", {s.vsc.data()->data(), 192, false}},
+        {"DC", {reinterpret_cast<const float*>(&c), 131, false}},
         {"c", {s.vsc.data()->data(), 192, false}},
         {"surf", {c.surf, 1, false}},       {"fogp", {c.fog, 1, false}},
         {"fogcolor", {c.fog_color, 1, false}}, {"misc", {c.misc, 1, false}},
