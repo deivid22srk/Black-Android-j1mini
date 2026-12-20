@@ -832,6 +832,12 @@ struct Tex {
     uint64_t sig = 0;
     uint64_t frame = 0;
     uint64_t palette = 0;
+    // M5 full-26: shape of the storage already allocated in GL, so a same-size
+    // re-upload (the 320x240 texture that re-uploads every frame) can use
+    // glTexSubImage2D instead of glTexImage2D reallocating under the GPU
+    uint32_t up_w = 0, up_h = 0;
+    GLenum up_internal = 0;
+    uint64_t uploads = 0;
     explicit operator bool() const { return tex != 0; }
 };
 
@@ -1007,6 +1013,7 @@ private:
     uint64_t diag_presents_ = 0, diag_clears_ = 0, diag_draws_ = 0, diag_copies_ = 0;
     uint32_t last_clear_color_ = 0;
     bool diag_readback_due_ = false;
+    uint64_t sample_frame_ = ~0ull;  // M5 full-26: log every draw of this present
     uint64_t diag_count_ = 0;
     // M5 perf state caches: on a tile-based Mali-400 an FBO re-attach or rebind
     // per draw forces a tile flush/resolve; sampler params and program switches
@@ -1069,6 +1076,10 @@ void Gles2Backend::LogLimits() {
     glGetIntegerv(GL_MAX_FRAGMENT_UNIFORM_VECTORS, &max_frag_uniforms_);
     const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
     std::string exts = ext ? ext : "";
+    GLint frag_highp[2] = {}, frag_highp_prec = 0;
+    glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, frag_highp, &frag_highp_prec);
+    LOGI("gles2: fragment highp range %d..%d prec %d (0 = unsupported, DC/varyings stay mediump)",
+         frag_highp[0], frag_highp[1], frag_highp_prec);
     depth_texture_ = exts.find("GL_OES_depth_texture") != std::string::npos;
     etc1_ = exts.find("GL_OES_compressed_ETC1_RGB8_texture") != std::string::npos;
     LOGI("gles2: %s / %s, max texture %d, varyings %d, fragment uniforms %d, depth texture %d, ETC1 %d",
@@ -1523,33 +1534,54 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
                 rows = scaled.data();
                 row_pitch = w * 4;
             }
-            // BGRA -> RGBA with the row flip restored (full-20: logo legible but
-            // upside down without it — the SDK shader's v convention expects GL
+            // BGRA -> RGB565/RGBA with the row flip restored (full-20: logo legible
+            // but upside down without it — the SDK shader's v convention expects GL
             // row order, bottom-up, unlike the Vulkan upload). Present/readback
             // flips are separate: they compensate the FBO row order, so this is
             // not a double flip. NPOT levels keep clamp/no-mip at sampler time.
-            std::vector<uint8_t> rgba(size_t(w) * h * 4);
+            // M5 full-26: one pass straight to 565 (was BGRA->RGBA then RGBA->565,
+            // two full-image loops on the per-frame 320x240 re-upload), and a
+            // same-shape re-upload goes through glTexSubImage2D: glTexImage2D
+            // reallocates storage the GPU may still be sampling, the same class
+            // of driver sync that made glBufferSubData cost 617ms/frame (full-24).
+            GLenum face = d.cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D;
+            bool reuse = !d.cube && tx.levels == 1 && l == 0 && tx.up_w == w && tx.up_h == h &&
+                         tx.up_internal != 0;
+            std::vector<uint16_t> rgb565(size_t(w) * h);
             bool opaque = true;
-            for (uint32_t y = 0; y < h; y++)
+            for (uint32_t y = 0; y < h; y++) {
+                const uint8_t* src = rows + size_t(y) * row_pitch;
+                uint16_t* dst = &rgb565[size_t(h - 1 - y) * w];  // flip to GL row order
                 for (uint32_t x = 0; x < w; x++) {
-                    const uint8_t* c = rows + size_t(y) * row_pitch + size_t(x) * 4;
-                    uint8_t* o = &rgba[(size_t(h - 1 - y) * w + x) * 4];  // flip to GL row order
-                    o[0] = c[2]; o[1] = c[1]; o[2] = c[0]; o[3] = c[3];
+                    const uint8_t* c = src + size_t(x) * 4;  // BGRA
+                    dst[x] = uint16_t(((c[2] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[0] >> 3));
                     opaque &= c[3] == 255;
                 }
-            GLenum face = d.cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : GL_TEXTURE_2D;
+            }
             if (opaque && !fi.depth) {
-                std::vector<uint16_t> rgb565(size_t(w) * h);
-                for (size_t i = 0; i < rgb565.size(); i++) {
-                    const uint8_t* c = &rgba[i * 4];
-                    rgb565[i] = uint16_t(((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3));
-                }
-                glTexImage2D(face, GLint(l), GL_RGB, GLsizei(w), GLsizei(h), 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5,
-                             rgb565.data());
+                if (reuse && tx.up_internal == GL_RGB)
+                    glTexSubImage2D(face, 0, 0, 0, GLsizei(w), GLsizei(h), GL_RGB,
+                                    GL_UNSIGNED_SHORT_5_6_5, rgb565.data());
+                else
+                    glTexImage2D(face, GLint(l), GL_RGB, GLsizei(w), GLsizei(h), 0, GL_RGB,
+                                 GL_UNSIGNED_SHORT_5_6_5, rgb565.data());
+                if (l == 0 && f == 0) { tx.up_w = w; tx.up_h = h; tx.up_internal = GL_RGB; }
                 bytes += rgb565.size() * 2;
             } else {
-                glTexImage2D(face, GLint(l), GL_RGBA, GLsizei(w), GLsizei(h), 0, GL_RGBA, GL_UNSIGNED_BYTE,
-                             rgba.data());
+                std::vector<uint8_t> rgba(size_t(w) * h * 4);
+                for (uint32_t y = 0; y < h; y++)
+                    for (uint32_t x = 0; x < w; x++) {
+                        const uint8_t* c = rows + size_t(y) * row_pitch + size_t(x) * 4;
+                        uint8_t* o = &rgba[(size_t(h - 1 - y) * w + x) * 4];
+                        o[0] = c[2]; o[1] = c[1]; o[2] = c[0]; o[3] = c[3];
+                    }
+                if (reuse && tx.up_internal == GL_RGBA)
+                    glTexSubImage2D(face, 0, 0, 0, GLsizei(w), GLsizei(h), GL_RGBA,
+                                    GL_UNSIGNED_BYTE, rgba.data());
+                else
+                    glTexImage2D(face, GLint(l), GL_RGBA, GLsizei(w), GLsizei(h), 0, GL_RGBA,
+                                 GL_UNSIGNED_BYTE, rgba.data());
+                if (l == 0 && f == 0) { tx.up_w = w; tx.up_h = h; tx.up_internal = GL_RGBA; }
                 bytes += rgba.size();
             }
         }
@@ -1558,6 +1590,11 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
     tx.bytes = bytes;
     tex_uploads_++;
     tex_upload_bytes_ += bytes;
+    // M5 full-26: name the texture that re-uploads every frame (full-25:
+    // ~1 upload/frame, ~146KB, bindtex 6.5ms) so its identity is in the log
+    if (++tx.uploads > 1)
+        LOG_FIRST(20, "gles2: tex re-upload #%llu data %08X fmt %02X %ux%u levels %u bytes %zu",
+                  (unsigned long long)tx.uploads, d.data, d.format, d.width, d.height, d.levels, bytes);
 }
 
 GLuint Gles2Backend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
@@ -1968,6 +2005,17 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
              (unsigned long long)draws_, prim, count, a.index_count, int(a.pretransformed), int(sh.prog),
              rt ? rt->data : 0, size.w, size.h, s.viewport.x, s.viewport.y, s.viewport.w, s.viewport.h,
              SimpleState(s, kMColorWriteEnable), SimpleState(s, kMBlendEnable), s.rs[kRsCullMode]);
+    if (presents_ == sample_frame_) {
+        TextureDesc td;
+        bool has_td = s.textures[0] && Describe(s.textures[0], td);
+        LOGI("gles2: sample draw prim %u count %u idx %u pretrans %d vp %.0f,%.0f %.0fx%.0f "
+             "blend %u %u/%u cull %X tex0 %s fmt %02X %ux%u lv %u lin %d rt %08X",
+             prim, count, a.index_count, int(a.pretransformed), s.viewport.x, s.viewport.y,
+             s.viewport.w, s.viewport.h, SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend),
+             SimpleState(s, kMDestBlend), s.rs[kRsCullMode], has_td ? "yes" : "no",
+             has_td ? td.format : 0, has_td ? td.width : 0, has_td ? td.height : 0,
+             has_td ? td.levels : 0, has_td ? int(td.linear) : 0, rt ? rt->data : 0);
+    }
     auto texbind_t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 4; i++) {
         glActiveTexture(GL_TEXTURE0 + i);
@@ -2389,6 +2437,7 @@ void Gles2Backend::MaybeDiag() {
     if (el < 5.0) return;
     diag_t_ = now;
     diag_readback_due_ = (++diag_count_ % 4) == 1;  // 1px readback stalls the pipe; 20 s is enough
+    sample_frame_ = presents_ + 2;  // M5 full-26: one frame of draw state per window
     LOGI("gles2: diag presents %llu/%llu clears %llu draws %llu copies %llu makecurrent_fails %llu "
          "fps %.1f targets %zu | per-s presents %.1f clears %.1f draws %.1f copies %.1f",
          (unsigned long long)presents_, (unsigned long long)present_calls_, (unsigned long long)clears_,
