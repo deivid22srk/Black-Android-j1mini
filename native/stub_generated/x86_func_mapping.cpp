@@ -72,3 +72,14 @@ extern "C" void __imp__sub_001FB560(X86Context&, unsigned char*) { StubGuest("__
 extern "C" void __imp__sub_001FBCE0(X86Context&, unsigned char*) { StubGuest("__imp__sub_001FBCE0"); }
 extern "C" void __imp__sub_001FE1D0(X86Context&, unsigned char*) { StubGuest("__imp__sub_001FE1D0"); }
 extern "C" void __imp__sub_0026E9C0(X86Context&, unsigned char*) { StubGuest("__imp__sub_0026E9C0"); }
+
+// run 19: dispatch/boot symbols the generated mapping normally provides. Empty/honest values:
+// no guest code exists in this build, so the mapping is empty and the entry point is 0;
+// dispatch::Init/boot must cope or fail loudly in the log -- never fake a game entry.
+extern "C" const unsigned int X86CodeBase = 0x10000;
+extern "C" const unsigned int X86CodeEnd = 0x10630;
+extern "C" const unsigned int X86EntryPoint = 0;
+extern "C" const void* const X86FuncMappings[] = {nullptr};
+extern "C" const void* const X86Continuations[] = {nullptr};
+extern "C" void __imp__sub_10010(X86Context&, unsigned char*) { StubGuest("__imp__sub_10010"); }
+extern "C" void __imp__sub_10020(X86Context&, unsigned char*) { StubGuest("__imp__sub_10020"); }
