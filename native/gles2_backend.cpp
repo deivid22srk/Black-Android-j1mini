@@ -1024,6 +1024,14 @@ private:
     double t_vupload_ms_ = 0, t_gldraw_ms_ = 0;
     double t_vorphan_ms_ = 0, t_vcopy_ms_ = 0, t_vsub_ms_ = 0, t_vattrib_ms_ = 0;
     std::vector<uint8_t> vstaging_;
+    // M5 full-25: client-array arenas, 3 rotating per Present. glBufferSubData
+    // syncs ~617ms/frame on this Mali driver even into a fresh ring region;
+    // client arrays hand the driver CPU pointers and let it copy at draw time.
+    // Arenas append within a frame so pointers stay valid until Present.
+    std::vector<uint8_t> varena_[3];
+    uint32_t varena_at_ = 0;
+    int varena_ring_ = 0;
+    uint64_t client_draws_ = 0;
     uint64_t vbytes_ = 0, ibytes_ = 0;
     uint64_t tex_uploads_ = 0, tex_upload_bytes_ = 0, target_uploads_ = 0;
     void BindFboRaw(GLuint fbo) {
@@ -1971,50 +1979,36 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     t_texbind_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - texbind_t0).count();
 
     auto vup_t0 = std::chrono::steady_clock::now();
-    // vertex data: one dynamic ring, orphaned when it wraps; client arrays would stall the Mali
-    // driver on every draw, a VBO upload at least batches
+    // M5 full-25: client arrays. full-24 proved glBufferSubData itself stalls
+    // ~617ms/frame on the Mali-400 driver (vorphan 0, vcopy 0.04) for 22KB.
+    // Stage guest->CPU arena (append, rotates per Present so in-flight draws
+    // keep valid pointers), unbind VBO/IBO, point attribs at CPU memory.
     uint32_t need = 0;
     for (uint32_t i = 0; i < a.buffer_count; i++) need += (a.buffers[i].bytes + 15) & ~15u;
     if (need > kUploadSize) {
         static bool logged = false;
-        if (!logged) { logged = true; LOGW("gles2: draw needs %u vertex bytes, ring is %u; skipped", need, kUploadSize); }
+        if (!logged) { logged = true; LOGW("gles2: draw needs %u vertex bytes, arena is %u; skipped", need, kUploadSize); }
         skip_ring_++;
         return;
     }
-    if (dyn_orphan_ || dyn_at_ + need > kUploadSize) {
-        auto orph_t0 = std::chrono::steady_clock::now();
-        glBindBuffer(GL_ARRAY_BUFFER, dyn_vbo_[dyn_ring_]);
-        glBufferData(GL_ARRAY_BUFFER, kUploadSize, nullptr, GL_DYNAMIC_DRAW);  // orphan
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dyn_ibo_[dyn_ring_]);
-        glBufferData(GL_ELEMENT_ARRAY_BUFFER, kUploadSize / 4, nullptr, GL_DYNAMIC_DRAW);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-        dyn_at_ = 0;
-        dyn_iat_ = 0;
-        dyn_orphan_ = false;
-        ring_orphans_++;
-        t_vorphan_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - orph_t0).count();
-    }
     vbytes_ += need;
+    auto& arena = varena_[varena_ring_];
+    if (varena_at_ + need > kUploadSize) varena_at_ = 0;  // wrap: oldest frame's data, GPU long done
+    if (arena.size() < kUploadSize) arena.resize(kUploadSize);  // once: realloc would move live pointers
     uint32_t voff[16] = {};
-    // stage guest->CPU first (timed apart from the driver), then ONE SubData:
-    // per-buffer SubData on the Mali driver may sync/flush per call
     {
         auto copy_t0 = std::chrono::steady_clock::now();
-        if (vstaging_.size() < need) vstaging_.resize(need);
-        uint32_t at = 0;
+        uint32_t at = varena_at_;
         for (uint32_t i = 0; i < a.buffer_count; i++) {
             const VertexBuffer& b = a.buffers[i];
-            voff[i] = dyn_at_ + at;
-            if (b.src && b.bytes) std::memcpy(vstaging_.data() + at, b.src, b.bytes);
+            voff[i] = at;
+            if (b.src && b.bytes) std::memcpy(arena.data() + at, b.src, b.bytes);
             at += (b.bytes + 15) & ~15u;
         }
+        varena_at_ = at;
         t_vcopy_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copy_t0).count();
-        auto sub_t0 = std::chrono::steady_clock::now();
-        glBindBuffer(GL_ARRAY_BUFFER, dyn_vbo_[dyn_ring_]);
-        if (need) glBufferSubData(GL_ARRAY_BUFFER, GLintptr(dyn_at_), GLsizeiptr(need), vstaging_.data());
-        dyn_at_ += need;
-        t_vsub_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - sub_t0).count();
     }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     auto attrib_t0 = std::chrono::steady_clock::now();
     uint32_t want_mask = 0;
     for (int r = 0; r < 16; r++) {
@@ -2026,28 +2020,20 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         AttribShape shape = VertexShape(e.format);
         if (!(attrib_mask_ & (1u << prog->attr[r]))) glEnableVertexAttribArray(GLuint(prog->attr[r]));
         glVertexAttribPointer(GLuint(prog->attr[r]), shape.size, shape.type, shape.normalized,
-                              GLsizei(b.stride),
-                              reinterpret_cast<const void*>(uintptr_t(voff[e.buffer] + e.offset)));
+                              GLsizei(b.stride), arena.data() + voff[e.buffer] + e.offset);
     }
     t_vattrib_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attrib_t0).count();
     t_vupload_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vup_t0).count();
     auto gldraw_t0 = std::chrono::steady_clock::now();
     reached_gl_++;
+    client_draws_++;
     if (a.index_count) {
-        uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
-        ibytes_ += ibytes;
-        if (dyn_iat_ + ibytes > kUploadSize / 4) {
-            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dyn_ibo_[dyn_ring_]);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, kUploadSize / 4, nullptr, GL_DYNAMIC_DRAW);
-            dyn_iat_ = 0;
-            ring_orphans_++;
-        }
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, dyn_ibo_[dyn_ring_]);
-        glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, GLintptr(dyn_iat_), GLsizeiptr(ibytes), a.index_src);
-        glDrawElements(GlTopology(a), GLsizei(a.index_count), a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
-                       reinterpret_cast<const void*>(uintptr_t(dyn_iat_ + a.base_vertex * (a.index16 ? 2 : 4))));
-        dyn_iat_ += (ibytes + 15) & ~15u;
+        ibytes_ += a.index_count * (a.index16 ? 2 : 4);
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+        const uint8_t* idx = static_cast<const uint8_t*>(a.index_src) +
+                             size_t(a.base_vertex) * (a.index16 ? 2 : 4);
+        glDrawElements(GlTopology(a), GLsizei(a.index_count),
+                       a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, idx);
     } else {
         glDrawArrays(GlTopology(a), 0, GLsizei(a.draw_count));
     }
@@ -2375,10 +2361,10 @@ void Gles2Backend::Present(const Surface& front) {
     }
     presents_++;
     presents_done_.store(presents_);
-    // full-24: do NOT orphan/reset per frame. full-23 orphaned a 4MB+1MB ring
-    // every frame (orphans 1.0) and vupload was 606ms for 22KB. Append until
-    // wrap; orphan only then, so reuse distance is the whole ring.
-    (void)0;
+    // full-25: rotate client-array arena; the just-presented frame's arena is
+    // not reused for 2 more frames, so deferred driver reads stay valid.
+    varena_ring_ = (varena_ring_ + 1) % 3;
+    varena_at_ = 0;
     ReleaseOldTextures();
     fps_n_++;
     auto now = std::chrono::steady_clock::now();
