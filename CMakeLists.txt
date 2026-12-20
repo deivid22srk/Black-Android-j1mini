@@ -115,6 +115,34 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
     endif()
 endif()
 
+# Second __int128 use in the SDK runtime, found by the probe in run 3 (which got past shaders.cpp --
+# that patch works -- and reached [14/65]): cpu/rtl.cpp:146 computes only the high half,
+#   unsigned __int128 hi = (unsigned __int128)a * b >> 64;
+# Same treatment: 32-bit-limb mulhi yielding uint64_t, idempotent marker, WARNING if the pattern
+# moved. Only the FetchContent copy is touched.
+if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
+    set(_rtl_cpp ${SDK}/runtime/cpu/rtl.cpp)
+    if(EXISTS ${_rtl_cpp})
+        file(READ ${_rtl_cpp} _rtl_src)
+        if(_rtl_src MATCHES "BLACK_J1MINI_U128_PATCH_RTL")
+            message(STATUS "J1 mini: SDK rtl.cpp __int128 patch already applied")
+        elseif(_rtl_src MATCHES "unsigned __int128 hi = \\(unsigned __int128\\)a \\* b >> 64;")
+            string(REPLACE
+                "unsigned __int128 hi = (unsigned __int128)a * b >> 64;"
+                "/* BLACK_J1MINI_U128_PATCH_RTL: armv7 has no __int128; mulhi via 32-bit limbs */ const uint64_t hi = [&] { const uint64_t al = uint32_t(a), ah = a >> 32, bl = uint32_t(b), bh = b >> 32; const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh; const uint64_t mid = (ll >> 32) + uint32_t(lh) + uint32_t(hl); return hh + (lh >> 32) + (hl >> 32) + (mid >> 32); }();"
+                _rtl_src "${_rtl_src}")
+            file(WRITE ${_rtl_cpp} "${_rtl_src}")
+            message(STATUS "J1 mini: patched SDK rtl.cpp __int128 mulhi for armv7")
+        else()
+            message(WARNING "J1 mini: SDK rtl.cpp has no known __int128 pattern to patch; "
+                            "armv7 compile will fail there if the SDK still uses __int128. "
+                            "Inspect ${_rtl_cpp} around the multiply and update the patch.")
+        endif()
+    else()
+        message(WARNING "J1 mini: ${_rtl_cpp} not found; rtl __int128 patch skipped")
+    endif()
+endif()
+
 if(BLACK_HAVE_GAME)
     file(STRINGS ${REPO}/config/game.toml GAME_PARTITIONS REGEX "^partitions *=")
     string(REGEX MATCH "[0-9]+" GAME_PARTITIONS "${GAME_PARTITIONS}")
