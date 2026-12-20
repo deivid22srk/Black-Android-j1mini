@@ -180,6 +180,15 @@ uint64_t MemSig(uint32_t data, uint32_t total) {
     return sig;
 }
 
+// M5 perf: CPU time per phase, accumulated between diag windows (full-21: 1.5 presents/s,
+// ~12 draws/frame; if draw+present CPU << frame time the guest/title side is the wall)
+struct ScopedMs {
+    double* acc;
+    std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
+    explicit ScopedMs(double* a) : acc(a) {}
+    ~ScopedMs() { *acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
+};
+
 struct GuestRect { int32_t left, top, right, bottom; };
 GuestRect ReadGuestRect(uint32_t rects, uint32_t i) {
     uint32_t r = rects + i * 16;
@@ -209,6 +218,9 @@ struct GlProgram {
     bool translated = false;
     GLint loc_tex[4] = {-1, -1, -1, -1};
     GLint loc_u_surf = -1;
+    // last VC/DC bytes uploaded to this program: menu draws resend identical
+    // constants, and glUniform4fv of 192 vec4 is driver work on the Mali
+    mutable std::vector<float> last_vc, last_dc;
     // attribute locations by guest register, -1 when the program does not read that register
     int attr[16];
     GlProgram() { for (int& a : attr) a = -1; }
@@ -689,8 +701,15 @@ void UploadUniforms(const GlProgram& p, const State& s, const DrawConstants& c) 
             if (!NameHasToken(u.name, e.token)) continue;
             int count = std::min(u.size, e.src.matrix ? e.src.vec4s / 4 : e.src.vec4s);
             if (count <= 0) break;
+            std::vector<float>* cache = nullptr;
+            if (!std::strcmp(e.token, "VC") || !std::strcmp(e.token, "c")) cache = &p.last_vc;
+            else if (!std::strcmp(e.token, "DC")) cache = &p.last_dc;
+            if (cache && cache->size() == size_t(count) * 4 &&
+                !std::memcmp(cache->data(), e.src.data, size_t(count) * 16))
+                break;  // identical constants already in the program
             if (e.src.matrix) glUniformMatrix4fv(u.loc, count, GL_FALSE, e.src.data);
             else glUniform4fv(u.loc, count, e.src.data);
+            if (cache) cache->assign(e.src.data, e.src.data + size_t(count) * 4);
             break;
         }
     }
@@ -980,6 +999,23 @@ private:
     uint64_t diag_presents_ = 0, diag_clears_ = 0, diag_draws_ = 0, diag_copies_ = 0;
     uint32_t last_clear_color_ = 0;
     bool diag_readback_due_ = false;
+    uint64_t diag_count_ = 0;
+    // M5 perf state caches: on a tile-based Mali-400 an FBO re-attach or rebind
+    // per draw forces a tile flush/resolve; sampler params and program switches
+    // are driver calls the menu repeats identically every draw
+    GLint bound_fbo_ = -1, bound_depth_rb_ = -1, bound_stencil_rb_ = -1;
+    GLuint cur_prog_ = 0;
+    uint32_t attrib_mask_ = 0;
+    std::unordered_map<uint64_t, uint64_t> sampler_cache_;
+    double t_draw_ms_ = 0, t_present_ms_ = 0, t_swap_ms_ = 0, t_ui_ms_ = 0;
+    double t_bindtex_ms_ = 0, t_uniforms_ms_ = 0, t_assemble_ms_ = 0;
+    uint64_t tex_uploads_ = 0, tex_upload_bytes_ = 0, target_uploads_ = 0;
+    void BindFboRaw(GLuint fbo) {
+        if (bound_fbo_ == GLint(fbo)) return;
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        bound_fbo_ = GLint(fbo);
+        bound_depth_rb_ = bound_stencil_rb_ = -1;  // attachments unknown after a raw bind
+    }
     std::atomic<uint64_t> presents_done_{0};
     double fps_ = 0;
     std::chrono::steady_clock::time_point fps_t_ = std::chrono::steady_clock::now();
@@ -1107,6 +1143,7 @@ bool Gles2Backend::Init(uint32_t width, uint32_t height) {
 // ---- targets
 
 void Gles2Backend::DestroyTarget(Target& t) {
+    if (t.fbo && bound_fbo_ == GLint(t.fbo)) bound_fbo_ = bound_depth_rb_ = bound_stencil_rb_ = -1;
     if (t.fb_tex) glDeleteTextures(1, &t.fb_tex);
     if (t.tex) glDeleteTextures(1, &t.tex);
     if (t.depth_rb) glDeleteRenderbuffers(1, &t.depth_rb);
@@ -1145,7 +1182,7 @@ Target* Gles2Backend::EnsureTarget(const Surface& s, bool depth) {
     t.w = std::clamp(uint32_t(std::lround(gw * scale_)), 1u, kMaxTargetDim);
     t.h = std::clamp(uint32_t(std::lround(gh * scale_)), 1u, kMaxTargetDim);
     glGenFramebuffers(1, &t.fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    BindFboRaw(t.fbo);
     if (depth) {
         glGenRenderbuffers(1, &t.depth_rb);
         glBindRenderbuffer(GL_RENDERBUFFER, t.depth_rb);
@@ -1178,10 +1215,10 @@ Target* Gles2Backend::EnsureTarget(const Surface& s, bool depth) {
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
         LOGE("gles2: no %ux%u %s target (FBO incomplete)", t.w, t.h, depth ? "depth" : "colour");
         DestroyTarget(t);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        BindFboRaw(0);
         return nullptr;
     }
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    BindFboRaw(0);
     t.data = data;
     t.bytes = depth ? gw * gh * 4 : GuestPitch(gw) * gh;
     t.epoch = DirtyEpoch(data);
@@ -1196,19 +1233,21 @@ Target* Gles2Backend::EnsureTarget(const Surface& s, bool depth) {
 // dynamic rendering attachment pair. A depth-only draw binds the depth target's own FBO.
 void Gles2Backend::BindTargetFbo(Target* color, Target* depth) {
     if (color) {
-        glBindFramebuffer(GL_FRAMEBUFFER, color->fbo);
-        if (depth && depth->depth_rb) {
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth->depth_rb);
-            if (depth->stencil)
-                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth->depth_rb);
-        } else {
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, 0);
-            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+        BindFboRaw(color->fbo);
+        GLint want_depth = (depth && depth->depth_rb) ? GLint(depth->depth_rb) : 0;
+        GLint want_stencil = (depth && depth->depth_rb && depth->stencil) ? GLint(depth->depth_rb) : 0;
+        if (bound_depth_rb_ != want_depth) {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, GLuint(want_depth));
+            bound_depth_rb_ = want_depth;
+        }
+        if (bound_stencil_rb_ != want_stencil) {
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, GLuint(want_stencil));
+            bound_stencil_rb_ = want_stencil;
         }
     } else if (depth) {
-        glBindFramebuffer(GL_FRAMEBUFFER, depth->fbo);
+        BindFboRaw(depth->fbo);
     } else {
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        BindFboRaw(0);
     }
 }
 
@@ -1223,6 +1262,7 @@ void Gles2Backend::Blit(GLuint src_tex, uint32_t src_w, uint32_t src_h, int32_t 
     glDisable(GL_SCISSOR_TEST);
     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
     glUseProgram(quad_prog_.prog);
+    cur_prog_ = quad_prog_.prog;
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, src_tex);
     glUniform1i(glGetUniformLocation(quad_prog_.prog, "img"), 0);
@@ -1242,6 +1282,7 @@ void Gles2Backend::Blit(GLuint src_tex, uint32_t src_w, uint32_t src_h, int32_t 
     glVertexAttribPointer(GLuint(p), 2, GL_FLOAT, GL_FALSE, 0, nullptr);
     glDrawArrays(GL_TRIANGLES, 0, 6);
     glDisableVertexAttribArray(GLuint(p));
+    attrib_mask_ = 0;  // Blit touched attrib state outside the draw mask
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 }
 
@@ -1273,8 +1314,9 @@ void Gles2Backend::UploadTarget(Target& t, const Surface& s) {
                  rgba.data());
     BindTargetFbo(&t, nullptr);
     Blit(tex, d.width, d.height, 0, 0, GLsizei(t.w), GLsizei(t.h), false, true, false);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    BindFboRaw(0);
     glDeleteTextures(1, &tex);
+    target_uploads_++;
     t.epoch = DirtyEpoch(t.data);
     t.sig = MemSig(t.data, t.bytes);
 }
@@ -1292,11 +1334,11 @@ GLuint Gles2Backend::Feedback(Target& t) {
     // copy the target into its feedback texture through a scratch FBO attachment swap
     GLuint fbo = 0;
     glGenFramebuffers(1, &fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    BindFboRaw(fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.fb_tex, 0);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
         Blit(t.tex, t.w, t.h, 0, 0, GLsizei(t.w), GLsizei(t.h), false, true, false);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    BindFboRaw(0);
     glDeleteFramebuffers(1, &fbo);
     return t.fb_tex;
 }
@@ -1387,6 +1429,8 @@ void DecodeDxt(Host host, const std::vector<uint8_t>& in, uint32_t row_pitch, ui
 bool Gles2Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key) {
     (void)fi;
     if (tx.tex) {
+        sampler_cache_.erase(uint64_t(tx.tex) << 2);
+        sampler_cache_.erase(uint64_t(tx.tex) << 2 | 1);
         glDeleteTextures(1, &tx.tex);
         texture_bytes_ -= tx.bytes;
     }
@@ -1479,6 +1523,8 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
     }
     texture_bytes_ = texture_bytes_ - tx.bytes + bytes;
     tx.bytes = bytes;
+    tex_uploads_++;
+    tex_upload_bytes_ += bytes;
 }
 
 GLuint Gles2Backend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
@@ -1588,10 +1634,20 @@ void Gles2Backend::ApplySampler(const State& s, int i, const DrawTextures& stage
             min_filter = GL_LINEAR;
         if (min_filter == GL_NEAREST_MIPMAP_NEAREST) min_filter = GL_NEAREST;
     }
-    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GLint(min_filter));
-    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, lin(t[kTssMagFilter]) ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(target, GL_TEXTURE_WRAP_S, GLint(npot ? GL_CLAMP_TO_EDGE : Address(t[kTssAddressU])));
-    glTexParameteri(target, GL_TEXTURE_WRAP_T, GLint(npot ? GL_CLAMP_TO_EDGE : Address(t[kTssAddressV])));
+    GLenum mag_filter = lin(t[kTssMagFilter]) ? GL_LINEAR : GL_NEAREST;
+    GLenum wrap_s = npot ? GL_CLAMP_TO_EDGE : Address(t[kTssAddressU]);
+    GLenum wrap_t = npot ? GL_CLAMP_TO_EDGE : Address(t[kTssAddressV]);
+    uint64_t skey = uint64_t(stages.tex[i]) << 2 | (target == GL_TEXTURE_CUBE_MAP ? 1 : 0);
+    uint64_t sval = uint64_t(min_filter) | uint64_t(mag_filter) << 16 | uint64_t(wrap_s) << 32 |
+                    uint64_t(wrap_t) << 48;
+    auto sit = sampler_cache_.find(skey);
+    if (sit == sampler_cache_.end() || sit->second != sval) {
+        sampler_cache_[skey] = sval;
+        glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GLint(min_filter));
+        glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GLint(mag_filter));
+        glTexParameteri(target, GL_TEXTURE_WRAP_S, GLint(wrap_s));
+        glTexParameteri(target, GL_TEXTURE_WRAP_T, GLint(wrap_t));
+    }
     // no anisotropy, no LOD bias, no border colour in core ES2: accepted losses, noted in the report
 }
 
@@ -1785,6 +1841,7 @@ GLenum GlTopology(const Assembled& a) {
 }
 
 void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+    ScopedMs draw_timer(&t_draw_ms_);
     if (!MakeCurrent()) return;
     if (++draws_ == 1) LOGI("gles2: first Draw prim %u count %u", prim, count);
     MaybeDiag();
@@ -1797,7 +1854,9 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
              SimpleState(s, kMDestBlend), s.rs[kRsCullMode], s.vs_handle);
     if (DepthCopy(s)) { skip_depthcopy_++; return; }
     Assembled& a = asm_;
-    if (!Assemble(s, prim, start, count, indices, a)) {
+    bool assembled;
+    { ScopedMs t(&t_assemble_ms_); assembled = Assemble(s, prim, start, count, indices, a); }
+    if (!assembled) {
         skip_assemble_++;
         LOG_FIRST(8, "gles2: Assemble failed prim %u start %u count %u idx %p", prim, start, count,
                   (const void*)indices);
@@ -1816,7 +1875,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (sh.prog && !s.vs->hash) s.vs->hash = Hash(s.vs->program.data(), s.vs->program.size() * 4) | 1;
     sh.vkey = VertexKey(s, a, sh);
     DrawTextures stages;
-    if (!BindStageTextures(s, stages)) return;
+    { ScopedMs t(&t_bindtex_ms_); if (!BindStageTextures(s, stages)) return; }
     bool glow = game::Opt().bloom && !effects::Prune(effects::kLampGlow);
     if (!glow) {
         // the glow composite skip of the Vulkan backend, kept so bloom-off means the same picture
@@ -1863,8 +1922,8 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
               std::max(0, std::min(y1, int32_t(H)) - std::max(y0, 0)));
 
     ApplyFixedState(s, a);
-    glUseProgram(prog->prog);
-    UploadUniforms(*prog, s, c);
+    if (cur_prog_ != prog->prog) { glUseProgram(prog->prog); cur_prog_ = prog->prog; }
+    { ScopedMs t(&t_uniforms_ms_); UploadUniforms(*prog, s, c); }
     if (prog->loc_u_surf >= 0) glUniform2f(prog->loc_u_surf, float(size.w), float(size.h));
     if (draws_ <= 3)
         LOGI("gles2: draw#%llu prim %u count %u idx %u pretrans %d prog %d rt %08X %ux%u vp %.0f,%.0f %.0fx%.0f cw %08X blend %u cull %X",
@@ -1903,16 +1962,15 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             glBufferSubData(GL_ARRAY_BUFFER, GLintptr(dyn_at_), GLsizeiptr(b.bytes), b.src);
         dyn_at_ += (b.bytes + 15) & ~15u;
     }
+    uint32_t want_mask = 0;
     for (int r = 0; r < 16; r++) {
         if (prog->attr[r] < 0) continue;
-        if (!((a.regs >> r) & 1)) {
-            glDisableVertexAttribArray(GLuint(prog->attr[r]));
-            continue;
-        }
+        if (!((a.regs >> r) & 1)) continue;
+        want_mask |= 1u << prog->attr[r];
         const VertexElement& e = a.elements[size_t(r)];
         const VertexBuffer& b = a.buffers[e.buffer];
         AttribShape shape = VertexShape(e.format);
-        glEnableVertexAttribArray(GLuint(prog->attr[r]));
+        if (!(attrib_mask_ & (1u << prog->attr[r]))) glEnableVertexAttribArray(GLuint(prog->attr[r]));
         glVertexAttribPointer(GLuint(prog->attr[r]), shape.size, shape.type, shape.normalized,
                               GLsizei(b.stride),
                               reinterpret_cast<const void*>(uintptr_t(voff[e.buffer] + e.offset)));
@@ -1928,10 +1986,11 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     } else {
         glDrawArrays(GlTopology(a), 0, GLsizei(a.draw_count));
     }
-    for (int r = 0; r < 16; r++)
-        if (prog->attr[r] >= 0) glDisableVertexAttribArray(GLuint(prog->attr[r]));
+    for (uint32_t m = attrib_mask_ & ~want_mask; m; m &= m - 1)
+        glDisableVertexAttribArray(GLuint(__builtin_ctz(m)));
+    attrib_mask_ = want_mask;
     glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    // keep the target FBO bound: unbinding/rebinding per draw flushes Mali tiles
 }
 
 // ---- clear, copy, read-back
@@ -1983,7 +2042,7 @@ void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
     if (rt) { rt->drawn = true; rt->n_clears++; }
     if (ds) ds->drawn = true;
     last_clear_color_ = color;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    BindFboRaw(0);
 }
 
 void Gles2Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
@@ -2032,7 +2091,7 @@ void Gles2Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, 
         Blit(src_t->tex, src_t->w, src_t->h, dx, int32_t(dst_t->h) - dy - (b - t), r - l, b - t, false, true, true);
     }
     dst_t->drawn = true;
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    BindFboRaw(0);
 }
 
 bool Gles2Backend::ReadBackTarget(Target& t, std::vector<uint8_t>& out) {
@@ -2050,10 +2109,10 @@ bool Gles2Backend::ReadBackTarget(Target& t, std::vector<uint8_t>& out) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, GLsizei(t.gw), GLsizei(t.gh), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         glGenFramebuffers(1, &fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        BindFboRaw(fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, scratch, 0);
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            BindFboRaw(0);
             glDeleteFramebuffers(1, &fbo);
             glDeleteTextures(1, &scratch);
             return false;
@@ -2067,7 +2126,7 @@ bool Gles2Backend::ReadBackTarget(Target& t, std::vector<uint8_t>& out) {
     }
     std::vector<uint8_t> rgba(size_t(w) * h * 4);
     glReadPixels(0, 0, GLsizei(w), GLsizei(h), GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    BindFboRaw(0);
     if (fbo) glDeleteFramebuffers(1, &fbo);
     if (scratch) glDeleteTextures(1, &scratch);
     if (glGetError() != GL_NO_ERROR) return false;
@@ -2170,6 +2229,8 @@ void Gles2Backend::ReleaseOldTextures() {
         if (frame > presents_) continue;  // touched this frame: never evict under a live draw
         auto it = textures_.find(key);
         if (it == textures_.end()) continue;
+        sampler_cache_.erase(uint64_t(it->second.tex) << 2);
+        sampler_cache_.erase(uint64_t(it->second.tex) << 2 | 1);
         glDeleteTextures(1, &it->second.tex);
         texture_bytes_ -= it->second.bytes;
         textures_.erase(it);
@@ -2188,6 +2249,7 @@ void Gles2Backend::ApplySettings() {
 }
 
 void Gles2Backend::Present(const Surface& front) {
+    ScopedMs present_timer(&t_present_ms_);
     present_calls_++;
     if (!MakeCurrent()) return;
     if (presents_ == 0) LOGI("gles2: first Present, foreground %d", int(host::Foreground()));
@@ -2198,7 +2260,7 @@ void Gles2Backend::Present(const Surface& front) {
     if (host::Foreground()) {
         int w = 0, h = 0;
         host::WindowPixels(w, h);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        BindFboRaw(0);
         glViewport(0, 0, w, h);
         glClearColor(0, 0, 0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -2221,7 +2283,7 @@ void Gles2Backend::Present(const Surface& front) {
             if (t) {
                 BindTargetFbo(t, nullptr);
                 glReadPixels(GLint(t->w / 2), GLint(t->h / 2), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, tgt_px);
-                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                BindFboRaw(0);
             }
             LOGI("gles2: readback front %08X %ux%u drawn %d gamma %d clear %08X target_px %u,%u,%u,%u window_px %u,%u,%u,%u",
                  t ? t->data : 0, t ? t->gw : 0, t ? t->gh : 0, t ? int(t->drawn) : -1, int(gamma_),
@@ -2232,7 +2294,9 @@ void Gles2Backend::Present(const Surface& front) {
                      tg.data, tg.depth ? "depth" : "colour", tg.gw, tg.gh, tg.w, tg.h,
                      (unsigned long long)tg.n_draws, (unsigned long long)tg.n_clears, int(tg.drawn));
         }
-        RenderUi(w, h);
+        { ScopedMs t(&t_ui_ms_); RenderUi(w, h); }
+        cur_prog_ = 0;      // ImGui leaves its own program/attribs bound
+        attrib_mask_ = 0;
         // honest 60 Hz pacing: the panel is 60 Hz and the title is a 30/60 Hz
         // Xbox game; if EGL ignores the swap interval (CPU ~200% on the J1
         // with a black screen, full-8), an unpaced Present spins the render
@@ -2240,7 +2304,7 @@ void Gles2Backend::Present(const Surface& front) {
         auto frame_deadline = last_swap_ + std::chrono::microseconds(16667);
         auto pre_swap = std::chrono::steady_clock::now();
         if (pre_swap < frame_deadline) std::this_thread::sleep_until(frame_deadline);
-        SDL_GL_SwapWindow(host::Window());
+        { ScopedMs t(&t_swap_ms_); SDL_GL_SwapWindow(host::Window()); }
         last_swap_ = std::chrono::steady_clock::now();
     }
     presents_++;
@@ -2268,7 +2332,7 @@ void Gles2Backend::MaybeDiag() {
     double el = std::chrono::duration<double>(now - diag_t_).count();
     if (el < 5.0) return;
     diag_t_ = now;
-    diag_readback_due_ = true;
+    diag_readback_due_ = (++diag_count_ % 4) == 1;  // 1px readback stalls the pipe; 20 s is enough
     LOGI("gles2: diag presents %llu/%llu clears %llu draws %llu copies %llu makecurrent_fails %llu "
          "fps %.1f targets %zu | per-s presents %.1f clears %.1f draws %.1f copies %.1f",
          (unsigned long long)presents_, (unsigned long long)present_calls_, (unsigned long long)clears_,
@@ -2284,6 +2348,20 @@ void Gles2Backend::MaybeDiag() {
          (unsigned long long)skip_notarget_, (unsigned long long)skip_glow_,
          (unsigned long long)skip_noprog_, (unsigned long long)skip_ring_,
          (unsigned long long)reached_gl_);
+    LOGI("gles2: perf cpu ms/frame draw %.2f (assemble %.2f bindtex %.2f uniforms %.2f) present %.2f "
+         "swap %.2f ui %.2f | tex_uploads %llu %.1fMB target_uploads %llu",
+         t_draw_ms_ / std::max(1.0, double(presents_ - diag_presents_)),
+         t_assemble_ms_ / std::max(1.0, double(presents_ - diag_presents_)),
+         t_bindtex_ms_ / std::max(1.0, double(presents_ - diag_presents_)),
+         t_uniforms_ms_ / std::max(1.0, double(presents_ - diag_presents_)),
+         t_present_ms_ / std::max(1.0, double(presents_ - diag_presents_)),
+         t_swap_ms_ / std::max(1.0, double(presents_ - diag_presents_)),
+         t_ui_ms_ / std::max(1.0, double(presents_ - diag_presents_)),
+         (unsigned long long)tex_uploads_, tex_upload_bytes_ / 1048576.0,
+         (unsigned long long)target_uploads_);
+    t_draw_ms_ = t_present_ms_ = t_swap_ms_ = t_ui_ms_ = 0;
+    t_bindtex_ms_ = t_uniforms_ms_ = t_assemble_ms_ = 0;
+    tex_uploads_ = tex_upload_bytes_ = target_uploads_ = 0;
     diag_presents_ = presents_;
     diag_clears_ = clears_;
     diag_draws_ = draws_;
