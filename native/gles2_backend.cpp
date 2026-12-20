@@ -207,6 +207,8 @@ struct GlProgram {
     GLuint prog = 0;
     std::vector<GlUniform> uniforms;
     bool translated = false;
+    GLint loc_tex[4] = {-1, -1, -1, -1};
+    GLint loc_u_surf = -1;
     // attribute locations by guest register, -1 when the program does not read that register
     int attr[16];
     GlProgram() { for (int& a : attr) a = -1; }
@@ -220,7 +222,7 @@ GLuint CompileGl(GLenum type, const char* src) {
     GLint ok = 0;
     glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char log[512] = {};
+        char log[2048] = {};
         glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
         LOGE("gles2: shader compile failed: %s", log);
         glDeleteShader(sh);
@@ -248,7 +250,7 @@ bool LinkGl(GlProgram& p, const std::string& vs_src, const std::string& fs_src) 
     GLint ok = 0;
     glGetProgramiv(p.prog, GL_LINK_STATUS, &ok);
     if (!ok) {
-        char log[512] = {};
+        char log[2048] = {};
         glGetProgramInfoLog(p.prog, sizeof(log), nullptr, log);
         LOGE("gles2: program link failed: %s", log);
         glDeleteProgram(p.prog);
@@ -260,6 +262,16 @@ bool LinkGl(GlProgram& p, const std::string& vs_src, const std::string& fs_src) 
         std::snprintf(name, sizeof(name), "v%d", r);
         p.attr[r] = glGetAttribLocation(p.prog, name);
     }
+    for (int i = 0; i < 4; i++) {
+        char name[8];
+        std::snprintf(name, sizeof(name), "tex%d", i);
+        p.loc_tex[i] = glGetUniformLocation(p.prog, name);
+        if (p.loc_tex[i] < 0) {
+            std::snprintf(name, sizeof(name), "t%d", i);
+            p.loc_tex[i] = glGetUniformLocation(p.prog, name);
+        }
+    }
+    p.loc_u_surf = glGetUniformLocation(p.prog, "u_surf");
     GLint nuni = 0;
     glGetProgramiv(p.prog, GL_ACTIVE_UNIFORMS, &nuni);
     for (GLint i = 0; i < nuni; i++) {
@@ -951,6 +963,7 @@ private:
     uint64_t presents_ = 0;
     uint64_t clears_ = 0, draws_ = 0, copies_ = 0, present_calls_ = 0, makecurrent_fails_ = 0;
     // M4: where Draw calls die before reaching a target (full-11: draws counted, target draws 0)
+    uint64_t prog_attempts_ = 0, prog_hits_ = 0, prog_translated_ = 0, prog_fallback_ = 0;
     uint64_t skip_depthcopy_ = 0, skip_assemble_ = 0, skip_notarget_ = 0, skip_glow_ = 0,
              skip_noprog_ = 0, skip_ring_ = 0, reached_gl_ = 0;
     std::chrono::steady_clock::time_point diag_t_ = std::chrono::steady_clock::now();
@@ -1491,23 +1504,61 @@ void Gles2Backend::ApplySampler(const State& s, int i, const DrawTextures& stage
 
 // ---- programs and fixed state
 
+// The cbuffer prune shrinks DC/VC per stage to the max constant index that stage reads, so VS and
+// FS end up declaring the same uniform array at different sizes and the Mali linker rejects the
+// program (full-15: "L0010 Uniform 'DC' differ on array size", both menu programs, magenta stayed).
+// Grow both declarations to the larger size before linking; upload already sends min(size, source).
+int UniformArraySize(const std::string& src, const char* name) {
+    std::string decl = std::string("uniform vec4 ") + name + "[";
+    size_t at = src.find(decl);
+    if (at == std::string::npos) return -1;
+    return std::atoi(src.c_str() + at + decl.size());
+}
+void SetUniformArraySize(std::string& src, const char* name, int size) {
+    std::string decl = std::string("uniform vec4 ") + name + "[";
+    size_t at = src.find(decl);
+    if (at == std::string::npos) return;
+    size_t close = src.find("];", at);
+    if (close == std::string::npos) return;
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "uniform vec4 %s[%d]", name, size);
+    src.replace(at, close - at, buf);
+}
+void HarmonizeUniformArrays(std::string& vs, std::string& fs) {
+    for (const char* name : {"DC", "VC"}) {
+        int a = UniformArraySize(vs, name), b = UniformArraySize(fs, name);
+        if (a < 0 || b < 0 || a == b) continue;
+        int m = std::max(a, b);
+        SetUniformArraySize(vs, name, m);
+        SetUniformArraySize(fs, name, m);
+        LOGI("gles2: harmonized uniform %s array %d/%d -> %d", name, a, b, m);
+    }
+}
+
 GlProgram* Gles2Backend::EnsureProgram(const State& s, const Assembled& a, DrawShaders& sh,
                                        const DrawTextures& stages) {
     uint64_t key = sh.vkey ^ (sh.pkey * kPixelKeySalt);
     auto it = programs_.find(key);
-    if (it != programs_.end()) return &it->second;
+    if (it != programs_.end()) { prog_hits_++; return &it->second; }
+    prog_attempts_++;
     std::string vs = TranslateHlsl(VertexHlsl(s, a, sh), true);
     PixelKey pk = MakePixelKey(s, stages.info);
     std::string fs = TranslateHlsl(PixelHlsl(pk), false);
+    HarmonizeUniformArrays(vs, fs);
+    LOGI("gles2: program attempt %016llx vs %zu fs %zu bytes DC %d/%d VC %d/%d",
+         (unsigned long long)key, vs.size(), fs.size(), UniformArraySize(vs, "DC"),
+         UniformArraySize(fs, "DC"), UniformArraySize(vs, "VC"), UniformArraySize(fs, "VC"));
     GlProgram& p = programs_[key];
     if (vs.empty() || fs.empty() || !LinkGl(p, vs, fs)) {
+        prog_fallback_++;  // negative cache: this key stays flat, never retranslated per draw
         // a shader that fails translation/link keeps the flat fallback for its key only
         p = fallback_prog_;
-        LOG_FIRST(8, "gles2: program %016llx fell back to flat (vs %zu fs %zu bytes)",
+        LOGI("gles2: program %016llx fell back to flat (vs %zu fs %zu bytes)",
                   (unsigned long long)key, vs.size(), fs.size());
     } else {
         p.translated = true;
-        LOG_FIRST(8, "gles2: translated program %016llx uniforms %zu", (unsigned long long)key,
+        prog_translated_++;
+        LOGI("gles2: translated program %016llx uniforms %zu", (unsigned long long)key,
                   p.uniforms.size());
     }
     return &p;
@@ -1682,10 +1733,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     ApplyFixedState(s, a);
     glUseProgram(prog->prog);
     UploadUniforms(*prog, s, c);
-    {
-        GLint loc = glGetUniformLocation(prog->prog, "u_surf");
-        if (loc >= 0) glUniform2f(loc, float(size.w), float(size.h));
-    }
+    if (prog->loc_u_surf >= 0) glUniform2f(prog->loc_u_surf, float(size.w), float(size.h));
     if (draws_ <= 3)
         LOGI("gles2: draw#%llu prim %u count %u idx %u pretrans %d prog %d rt %08X %ux%u vp %.0f,%.0f %.0fx%.0f cw %08X blend %u cull %X",
              (unsigned long long)draws_, prim, count, a.index_count, int(a.pretransformed), int(sh.prog),
@@ -1695,14 +1743,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         glActiveTexture(GL_TEXTURE0 + i);
         glBindTexture(stages.target[i], stages.tex[i]);
         ApplySampler(s, i, stages);
-        char name[8];
-        std::snprintf(name, sizeof(name), "tex%d", i);
-        GLint loc = glGetUniformLocation(prog->prog, name);
-        if (loc < 0) {
-            std::snprintf(name, sizeof(name), "t%d", i);
-            loc = glGetUniformLocation(prog->prog, name);
-        }
-        if (loc >= 0) glUniform1i(loc, i);
+        if (prog->loc_tex[i] >= 0) glUniform1i(prog->loc_tex[i], i);
     }
     glActiveTexture(GL_TEXTURE0);
 
@@ -2103,6 +2144,9 @@ void Gles2Backend::MaybeDiag() {
          (unsigned long long)makecurrent_fails_, fps_, targets_.size(),
          (presents_ - diag_presents_) / el, (clears_ - diag_clears_) / el,
          (draws_ - diag_draws_) / el, (copies_ - diag_copies_) / el);
+    LOGI("gles2: programs attempts %llu hits %llu translated %llu fallback %llu cached %zu",
+         (unsigned long long)prog_attempts_, (unsigned long long)prog_hits_,
+         (unsigned long long)prog_translated_, (unsigned long long)prog_fallback_, programs_.size());
     LOGI("gles2: draw skips depthcopy %llu assemble %llu notarget %llu glow %llu noprog %llu ring %llu reached_gl %llu",
          (unsigned long long)skip_depthcopy_, (unsigned long long)skip_assemble_,
          (unsigned long long)skip_notarget_, (unsigned long long)skip_glow_,
