@@ -133,19 +133,9 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "ndk;$NDK_VERSION" "cmake;$CMAKE_VERSION" > /dev/null
       - name: Build full-stub APK (armeabi-v7a, host+runtime+GLES2, no game code)
-        run: |
-          for attempt in 1 2 3; do
-            if sh gradlew assembleRelease -PblackAbi=armeabi-v7a -PblackFullStub=true --stacktrace; then
-              exit 0
-            fi
-            if [ "$attempt" -lt 3 ]; then
-              wait=$((attempt * 60))
-              echo "::warning::Gradle attempt $attempt failed (possibly Maven 429); retrying in ${wait}s"
-              sleep "$wait"
-            fi
-          done
-          echo "::error::Gradle failed after 3 attempts"
-          exit 1
+        # single attempt: the retry loop would triple every link-failure cycle; stub-apk keeps
+        # the Maven-429 retry, and a 429 here is fixed by re-running the job
+        run: sh gradlew assembleRelease -PblackAbi=armeabi-v7a -PblackFullStub=true --stacktrace
       - name: Check the APK really is armeabi-v7a
         run: |
           apk=app/build/outputs/apk/release/app-release.apk
