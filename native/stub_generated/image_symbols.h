@@ -213,3 +213,14 @@
 
 // nome do executavel guest no header gerado real (run 14: game_files.cpp)
 #define IMAGE_XBE "default.xbe"
+// run 19 (full link): symbols the SDK/host reference that the earlier grep missed
+#define SYM_BinkGetSummary 105E0
+#define HAS_BinkGetSummary 1
+#define SYM_D3DDevice_LightEnable 105F0
+#define HAS_D3DDevice_LightEnable 1
+#define SYM_D3DDevice_SetLight 10600
+#define HAS_D3DDevice_SetLight 1
+#define SYM_Lock2DSurface 10610
+#define HAS_Lock2DSurface 1
+#define SYM_XLaunchNewImageA 10620
+#define HAS_XLaunchNewImageA 1
