@@ -2,8 +2,21 @@
 # The x86 code is recompiled on the PC first (build.bat): this build takes generated/game as it is, with the SDK's
 # portable runtime, the game's sources in src and the Android host in native.
 
+# J1 mini fork (armeabi-v7a, Mali-400 GLES2, 959 MB): two extra modes, see README-J1MINI.md.
+#   BLACK_STUB=ON          no game code: libmain.so is native/stub_main.cpp only (SDL window + GLES2 triangle).
+#                          Turns itself on when generated/game or the xbe is absent, instead of the upstream
+#                          fatal error, so CI can build an installable APK before any default.xbe exists.
+#   BLACK_COMPILE_ONLY=ON  compile-check the full host + SDK runtime for the target ABI against stub generated
+#                          code (native/stub_generated), as an OBJECT library: no link, nothing runnable.
+# On armeabi-v7a the Vulkan backend is excluded and native/gles2_backend.cpp (milestone M2) provides
+# gpu::CreateBackend() instead, with EGL/GLESv2 linked. Its HLSL->GLSL ES translation is still a
+# stub, so a full armeabi-v7a link exists but draws flat until that lands (M2-BACKEND-GLES2.md).
+
 cmake_minimum_required(VERSION 3.22)
 project(black_android LANGUAGES C CXX)
+
+option(BLACK_STUB "Build the no-game stub libmain.so" OFF)
+option(BLACK_COMPILE_ONLY "Compile-check host+runtime objects only, no link" OFF)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,6 +24,49 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(REPO ${CMAKE_CURRENT_SOURCE_DIR})
 set(NATIVE ${CMAKE_CURRENT_SOURCE_DIR}/native)
 set(GAME ${CMAKE_CURRENT_SOURCE_DIR}/src)  # the game's hooks, sound, Direct3D 8 and settings
+
+# the recompiled code and the xbe it came from (checked early: the stub needs neither the SDK nor glslang)
+set(XBE_GENERATED ${REPO}/generated/game CACHE PATH "the recompiled code of default.xbe")
+set(XBE_IMAGE ${REPO}/assets/default.xbe CACHE FILEPATH "the xbe it was recompiled from")
+set(GEN ${XBE_GENERATED})
+set(XBE ${XBE_IMAGE})
+set(BLACK_HAVE_GAME OFF)
+if(EXISTS ${GEN}/x86_func_mapping.cpp AND EXISTS ${XBE})
+    set(BLACK_HAVE_GAME ON)
+endif()
+if(NOT BLACK_HAVE_GAME AND NOT BLACK_COMPILE_ONLY AND NOT BLACK_STUB)
+    message(STATUS "No recompiled code (generated/game or assets/default.xbe missing): BLACK_STUB on. "
+                   "Put the game in assets/ or iso/ and run build.bat for the full build.")
+    set(BLACK_STUB ON)
+endif()
+# armeabi-v7a means the J1 mini: no Vulkan, OpenGL ES 2.0
+set(BLACK_GLES2 OFF)
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    set(BLACK_GLES2 ON)
+endif()
+
+# SDL3 first: the stub needs only SDL, the full build fetches the rest below
+set(SDL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/SDL)
+if(NOT EXISTS ${SDL_DIR}/CMakeLists.txt)
+    message(FATAL_ERROR "SDL3 is missing from ${SDL_DIR}: the Gradle build clones it")
+endif()
+set(SDL_SHARED ON CACHE BOOL "" FORCE)
+set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_RENDER OFF CACHE BOOL "" FORCE)
+set(SDL_GPU OFF CACHE BOOL "" FORCE)
+set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+add_subdirectory(${SDL_DIR} ${CMAKE_CURRENT_BINARY_DIR}/SDL EXCLUDE_FROM_ALL)
+
+if(BLACK_STUB AND NOT BLACK_COMPILE_ONLY)
+    add_library(main SHARED ${NATIVE}/stub_main.cpp)
+    target_compile_options(main PRIVATE -fno-strict-aliasing -fsigned-char)
+if(BLACK_GLES2)
+    target_compile_definitions(main PRIVATE BLACK_GLES2 IMGUI_IMPL_OPENGL_ES2)
+endif()
+    target_link_libraries(main PRIVATE SDL3::SDL3 EGL GLESv2 android log)
+    return()
+endif()
 
 # the SDK: sdk/ in the repo, a checkout beside it, else downloaded
 include(FetchContent)
@@ -27,22 +83,21 @@ else()
     set(SDK ${xbe_sdk_SOURCE_DIR})
 endif()
 
-# the recompiled code and the xbe it came from
-set(XBE_GENERATED ${REPO}/generated/game CACHE PATH "the recompiled code of default.xbe")
-set(XBE_IMAGE ${REPO}/assets/default.xbe CACHE FILEPATH "the xbe it was recompiled from")
-set(GEN ${XBE_GENERATED})
-set(XBE ${XBE_IMAGE})
-if(NOT EXISTS ${GEN}/x86_func_mapping.cpp OR NOT EXISTS ${XBE})
-    message(FATAL_ERROR "No recompiled code: put the game in assets/ or iso/ and run build.bat, it writes generated/game")
+if(BLACK_HAVE_GAME)
+    file(STRINGS ${REPO}/config/game.toml GAME_PARTITIONS REGEX "^partitions *=")
+    string(REGEX MATCH "[0-9]+" GAME_PARTITIONS "${GAME_PARTITIONS}")
+    math(EXPR last "${GAME_PARTITIONS} - 1")
+    set(GEN_SOURCES ${GEN}/x86_func_mapping.cpp)
+    foreach(i RANGE ${last})
+        list(APPEND GEN_SOURCES ${GEN}/x86_recomp.${i}.cpp)
+    endforeach()
+    file(SHA1 ${XBE} xbe_sha1)
+else()
+    # compile-only probe: stub generated code, every guest address 0 (native/stub_generated)
+    set(GEN ${NATIVE}/stub_generated)
+    set(GEN_SOURCES ${GEN}/x86_func_mapping.cpp)
+    set(xbe_sha1 "stub-no-xbe")
 endif()
-file(STRINGS ${REPO}/config/game.toml GAME_PARTITIONS REGEX "^partitions *=")
-string(REGEX MATCH "[0-9]+" GAME_PARTITIONS "${GAME_PARTITIONS}")
-math(EXPR last "${GAME_PARTITIONS} - 1")
-set(GEN_SOURCES ${GEN}/x86_func_mapping.cpp)
-foreach(i RANGE ${last})
-    list(APPEND GEN_SOURCES ${GEN}/x86_recomp.${i}.cpp)
-endforeach()
-file(SHA1 ${XBE} xbe_sha1)
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/image_sha1.cpp CONTENT "extern const char kImageSha1[] = \"${xbe_sha1}\";\n")
 # the build's version for the log: the commit when the project is in git, else unknown
 set(BUILD_COMMIT "unknown")
@@ -56,19 +111,7 @@ if(GIT_EXECUTABLE)
 endif()
 file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/build_info.h CONTENT "#define BLACK_COMMIT \"${BUILD_COMMIT}\"\n")
 
-# dependencies: SDL3 from the checkout Gradle makes (its Java side goes into the APK), the rest fetched
-set(SDL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/SDL)
-if(NOT EXISTS ${SDL_DIR}/CMakeLists.txt)
-    message(FATAL_ERROR "SDL3 is missing from ${SDL_DIR}: the Gradle build clones it")
-endif()
-set(SDL_SHARED ON CACHE BOOL "" FORCE)
-set(SDL_STATIC OFF CACHE BOOL "" FORCE)
-set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-set(SDL_RENDER OFF CACHE BOOL "" FORCE)
-set(SDL_GPU OFF CACHE BOOL "" FORCE)
-set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
-add_subdirectory(${SDL_DIR} ${CMAKE_CURRENT_BINARY_DIR}/SDL EXCLUDE_FROM_ALL)
-
+# the remaining dependencies, fetched
 set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
 set(ENABLE_HLSL ON CACHE BOOL "" FORCE)
 set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
@@ -88,26 +131,55 @@ list(FILTER RUNTIME_SOURCES EXCLUDE REGEX
 # the game's sources: its hooks, sound, Direct3D 8 and settings
 file(GLOB GAME_HOST_SOURCES CONFIGURE_DEPENDS ${GAME}/*/*.cpp)
 file(GLOB ANDROID_SOURCES CONFIGURE_DEPENDS ${NATIVE}/*.cpp)
+list(REMOVE_ITEM ANDROID_SOURCES ${NATIVE}/stub_main.cpp)
+if(BLACK_GLES2)
+    # no Vulkan on the Mali-400: native/gles2_backend.cpp replaces these two files
+    list(REMOVE_ITEM ANDROID_SOURCES ${NATIVE}/vulkan.cpp ${NATIVE}/vk_shader.cpp)
+    set(IMGUI_BACKEND ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
+else()
+    # the glob above picks the GLES2 backend up on every ABI; it only belongs in the J1 mini build
+    list(REMOVE_ITEM ANDROID_SOURCES ${NATIVE}/gles2_backend.cpp)
+    set(IMGUI_BACKEND ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+endif()
 set(IMGUI_SOURCES ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
-    ${imgui_SOURCE_DIR}/imgui_widgets.cpp ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp)
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp ${IMGUI_BACKEND})
 
-add_library(main SHARED ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${ANDROID_SOURCES} ${GEN_SOURCES} ${IMGUI_SOURCES}
-            ${CMAKE_CURRENT_BINARY_DIR}/image_sha1.cpp)
+if(BLACK_COMPILE_ONLY)
+    add_library(main OBJECT ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${ANDROID_SOURCES} ${GEN_SOURCES} ${IMGUI_SOURCES}
+                ${CMAKE_CURRENT_BINARY_DIR}/image_sha1.cpp)
+else()
+    add_library(main SHARED ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${ANDROID_SOURCES} ${GEN_SOURCES} ${IMGUI_SOURCES}
+                ${CMAKE_CURRENT_BINARY_DIR}/image_sha1.cpp)
+endif()
 # compat/ for the SDK's x86 header, the SDK harness's for the Winsock and DXGI names its portable runtime uses
 target_include_directories(main PRIVATE ${NATIVE}/compat ${SDK}/harness/compat ${NATIVE} ${GAME} ${SDK}/runtime ${GEN}
                            ${CMAKE_CURRENT_BINARY_DIR} ${glslang_SOURCE_DIR})
 target_include_directories(main SYSTEM PRIVATE ${imgui_SOURCE_DIR})
+if(BLACK_GLES2)
+    # the host's own switch (native/main.cpp's OpenGL window) and ImGui's ES2 mode; without these the
+    # full armeabi-v7a build created a Vulkan window for a GLES2 backend
+    target_compile_definitions(main PRIVATE BLACK_GLES2 IMGUI_IMPL_OPENGL_ES2)
+endif()
 # x86 chars are signed, as the game's code and the runtime were written for
 target_compile_options(main PRIVATE -fno-strict-aliasing -fsigned-char)
 set(HOST_SOURCES ${RUNTIME_SOURCES} ${GAME_HOST_SOURCES} ${ANDROID_SOURCES})
 set_source_files_properties(${HOST_SOURCES} PROPERTIES COMPILE_OPTIONS "-include;${NATIVE}/compat/crt.h")
 set_source_files_properties(${GEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fsigned-char")
-set_source_files_properties(${NATIVE}/vk_shader.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_HLSL)
+if(NOT BLACK_GLES2)
+    set_source_files_properties(${NATIVE}/vk_shader.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_HLSL)
+endif()
 set_source_files_properties(${NATIVE}/game_files.cpp PROPERTIES
     COMPILE_DEFINITIONS "EUROPE_PATCH=\"${GAME}/common/europe.patch\""
     OBJECT_DEPENDS ${GAME}/common/europe.patch)
-target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang glslang-default-resource-limits
-                      vulkan android log)
-# 16 KB pages, as Android 15 devices may have
-target_link_options(main PRIVATE -Wl,-z,max-page-size=16384)
+if(NOT BLACK_COMPILE_ONLY)
+    if(BLACK_GLES2)
+        target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang
+                              glslang-default-resource-limits EGL GLESv2 android log)
+    else()
+        target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang
+                              glslang-default-resource-limits vulkan android log)
+        # 16 KB pages, as Android 15 devices may have (arm64 only; the J1 mini has 4 KB pages)
+        target_link_options(main PRIVATE -Wl,-z,max-page-size=16384)
+    endif()
+endif()
