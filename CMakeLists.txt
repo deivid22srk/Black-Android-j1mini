@@ -380,9 +380,15 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
     set(_log_cpp ${SDK}/runtime/core/log.cpp)
     if(EXISTS ${_log_cpp})
         file(READ ${_log_cpp} _log_src)
-        if(_log_src MATCHES "BLACK_J1MINI_LOG_PATCH")
+        # literal FIND, not MATCHES: the regex form silently failed to match
+        # under the AGP CMake (3.31.6) in CI run 8 -- WARNING in the configure
+        # log, Info lines dropped on the J1 -- while matching under CMake
+        # 3.28 locally. FIND has no regex engine to disagree with.
+        string(FIND "${_log_src}" "BLACK_J1MINI_LOG_PATCH" _log_marker)
+        string(FIND "${_log_src}" "if (!kVerbose && lv < Level::Error) return;" _log_filter)
+        if(NOT _log_marker EQUAL -1)
             message(STATUS "J1 mini: SDK log.cpp Info patch already applied")
-        elseif(_log_src MATCHES "if \(!kVerbose && lv < Level::Error\) return;")
+        elseif(NOT _log_filter EQUAL -1)
             string(REPLACE
                 "if (!kVerbose && lv < Level::Error) return;"
                 "/* BLACK_J1MINI_LOG_PATCH: keep Info/Warn in release on the J1 */ if (lv < Level::Info) return;"
@@ -394,7 +400,7 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
             file(WRITE ${_log_cpp} "${_log_src}")
             message(STATUS "J1 mini: patched SDK log.cpp to keep Info lines in release")
         else()
-            message(WARNING "J1 mini: SDK log.cpp filter pattern not found; Info logs will be dropped in release")
+            message(WARNING "J1 mini: SDK log.cpp filter pattern not found (FIND=${_log_filter}); Info logs will be dropped in release")
         endif()
     endif()
 endif()
