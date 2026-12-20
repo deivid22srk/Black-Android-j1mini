@@ -210,3 +210,6 @@
 #define HAS_IDirectSound_SetVelocity 1
 #define HAS_IDirectSound_SynchPlayback 1
 #define HAS_XAudioDownloadEffectsImage 1
+
+// nome do executavel guest no header gerado real (run 14: game_files.cpp)
+#define IMAGE_XBE "default.xbe"
