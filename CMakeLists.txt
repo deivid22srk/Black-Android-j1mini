@@ -83,6 +83,38 @@ else()
     set(SDK ${xbe_sdk_SOURCE_DIR})
 endif()
 
+# J1 mini: the SDK runtime's gpu/shaders.cpp multiplies in unsigned __int128 (line 560 at the pinned
+# commit), which armv7 clang rejects outright -- the first real 64-bit wall in the runtime, found by
+# the host-compile-probe in CI run 1. Without forking the SDK, patch the downloaded copy at configure
+# time: the 128-bit product becomes a 32-bit-limb decomposition yielding the same hi/lo pair, wrapped
+# in a tiny local struct so the likely uses of the result -- (uint64_t)r for the low half and r >> 64
+# for the high half -- keep compiling unchanged. Any other use (arithmetic, comparison, other shifts)
+# will fail loudly in the probe, which is the signal to look at the real context. Idempotent via the
+# marker comment; if the pattern is absent (SDK moved), warn instead of failing silently. Only the
+# FetchContent copy under the build dir is touched: a local sdk/ or sibling checkout is left alone.
+if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
+    set(_shaders_cpp ${SDK}/runtime/gpu/shaders.cpp)
+    if(EXISTS ${_shaders_cpp})
+        file(READ ${_shaders_cpp} _shaders_src)
+        if(_shaders_src MATCHES "BLACK_J1MINI_U128_PATCH")
+            message(STATUS "J1 mini: SDK shaders.cpp __int128 patch already applied")
+        elseif(_shaders_src MATCHES "unsigned __int128 r = static_cast<unsigned __int128>\\(a\\) \\* b;")
+            string(REPLACE
+                "unsigned __int128 r = static_cast<unsigned __int128>(a) * b;"
+                "/* BLACK_J1MINI_U128_PATCH: armv7 has no __int128; same product via 32-bit limbs */ struct BlackU128 { uint64_t lo, hi; constexpr operator uint64_t() const { return lo; } constexpr BlackU128 operator>>(int s) const { return s >= 64 ? BlackU128{hi >> (s - 64), 0} : BlackU128{(lo >> s) | (hi << (64 - s)), hi >> s}; } }; const BlackU128 r = [&] { const uint64_t al = uint32_t(a), ah = a >> 32, bl = uint32_t(b), bh = b >> 32; const uint64_t ll = al * bl, lh = al * bh, hl = ah * bl, hh = ah * bh; const uint64_t mid = (ll >> 32) + uint32_t(lh) + uint32_t(hl); return BlackU128{(mid << 32) | uint32_t(ll), hh + (lh >> 32) + (hl >> 32) + (mid >> 32)}; }();"
+                _shaders_src "${_shaders_src}")
+            file(WRITE ${_shaders_cpp} "${_shaders_src}")
+            message(STATUS "J1 mini: patched SDK shaders.cpp __int128 multiply for armv7")
+        else()
+            message(WARNING "J1 mini: SDK shaders.cpp has no known __int128 pattern to patch; "
+                            "armv7 compile will fail there if the SDK still uses __int128. "
+                            "Inspect ${_shaders_cpp} around the multiply and update the patch.")
+        endif()
+    else()
+        message(WARNING "J1 mini: ${_shaders_cpp} not found; __int128 patch skipped")
+    endif()
+endif()
+
 if(BLACK_HAVE_GAME)
     file(STRINGS ${REPO}/config/game.toml GAME_PARTITIONS REGEX "^partitions *=")
     string(REGEX MATCH "[0-9]+" GAME_PARTITIONS "${GAME_PARTITIONS}")
