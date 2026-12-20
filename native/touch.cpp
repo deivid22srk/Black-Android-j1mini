@@ -642,6 +642,8 @@ struct Finger {
 std::mutex g_lock;
 std::vector<Finger> g_fingers;
 bool g_pressed[kButtonCount] = {};
+uint64_t g_pressed_until[kButtonCount] = {};  // J1 mini: a tap latches this long so a slow guest poll cannot miss it
+constexpr uint64_t kButtonLatchMs = 300;
 float g_stick_x = 0, g_stick_y = 0;  // -1 to 1, y up
 float g_cursor_x = 0, g_cursor_y = 0;  // the menu cursor, pixels
 bool g_cursor_down = false;
@@ -832,6 +834,8 @@ bool Dpad(size_t i) { return kButtons[i].press >= kBit && kButtons[i].press < kB
 
 void Recount() {
     std::fill(std::begin(g_pressed), std::end(g_pressed), false);
+    for (size_t i = 0; i < kButtonCount; i++)
+        if (NowMs() < g_pressed_until[i]) g_pressed[i] = true;
     bool stick = false;
     for (const Finger& f : g_fingers) {
         if (f.role == Role::Button) g_pressed[f.button] = !Dpad(f.button) || DpadStep(NowMs() - f.down_ms);
@@ -884,6 +888,7 @@ void FingerDown(SDL_FingerID id, float x, float y) {
         f.role = Role::Button;
         f.button = b;
         f.down_ms = NowMs();
+        g_pressed_until[b] = NowMs() + kButtonLatchMs;
         if (kButtons[b].press == kPanel) app::ToggleMenu();
         if (kButtons[b].press == kGyro) gyro::NextMode();
     } else if (InMenus()) {
