@@ -1705,8 +1705,13 @@ void Gles2Backend::ApplySampler(const State& s, int i, const DrawTextures& stage
         if (min_filter == GL_NEAREST_MIPMAP_NEAREST) min_filter = GL_NEAREST;
     }
     GLenum mag_filter = lin(t[kTssMagFilter]) ? GL_LINEAR : GL_NEAREST;
-    GLenum wrap_s = npot ? GL_CLAMP_TO_EDGE : Address(t[kTssAddressU]);
-    GLenum wrap_t = npot ? GL_CLAMP_TO_EDGE : Address(t[kTssAddressV]);
+    // M5 full-28 diagnostic: logo/text sample half a texture rotated in U
+    // (ACK BLA) with REPEAT closing the wrap. Force clamp on guest textures:
+    // smear at the edge means the UV itself is offset, identical wrap means
+    // the uploaded data is rotated. Vulkan clamps WRAP for unit texcoords.
+    GLenum wrap_s = GL_CLAMP_TO_EDGE;
+    GLenum wrap_t = GL_CLAMP_TO_EDGE;
+    (void)npot;
     uint64_t skey = uint64_t(stages.tex[i]) << 2 | (target == GL_TEXTURE_CUBE_MAP ? 1 : 0);
     uint64_t sval = uint64_t(min_filter) | uint64_t(mag_filter) << 16 | uint64_t(wrap_s) << 32 |
                     uint64_t(wrap_t) << 48;
@@ -2011,12 +2016,13 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         TextureDesc td;
         bool has_td = s.textures[0] && Describe(s.textures[0], td);
         LOGI("gles2: sample draw prim %u count %u idx %u pretrans %d vp %d,%d %dx%d "
-             "blend %u %u/%u cull %X tex0 %s fmt %02X %ux%u lv %u lin %d rt %08X",
+             "blend %u %u/%u cull %X tex0 %s fmt %02X %ux%u lv %u lin %d addr %u/%u rt %08X",
              prim, count, a.index_count, int(a.pretransformed), int(s.viewport.x), int(s.viewport.y),
              int(s.viewport.w), int(s.viewport.h), SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend),
              SimpleState(s, kMDestBlend), s.rs[kRsCullMode], has_td ? "yes" : "no",
              has_td ? td.format : 0, has_td ? td.width : 0, has_td ? td.height : 0,
-             has_td ? td.levels : 0, has_td ? int(td.linear) : 0, rt ? rt->data : 0);
+             has_td ? td.levels : 0, has_td ? int(td.linear) : 0, s.tss[0][kTssAddressU],
+             s.tss[0][kTssAddressV], rt ? rt->data : 0);
     }
     auto texbind_t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 4; i++) {
