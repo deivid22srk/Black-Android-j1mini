@@ -144,6 +144,38 @@ if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
     endif()
 endif()
 
+# SDK harness/compat/winsock2.h:74 (run 8): its recvfrom wrapper calls ::recvfrom, which is ambiguous
+# on bionic with _FORTIFY_SOURCE=2 -- sys/socket.h declares both the plain and the fortified
+# (__pass_object_size) overload, and neither wins. Route the wrapper through the raw syscall instead,
+# which has exactly one meaning. Same treatment as the __int128 patches: only the FetchContent copy,
+# idempotent marker, WARNING if the pattern moved. Uncertainty: the log shows the one line and its
+# candidates, not the whole header; if unistd/syscall headers are not already included, the inserted
+# includes cover it, and any sibling wrapper (sendto etc.) hitting the same ambiguity will be named
+# by the probe next.
+if(BLACK_GLES2 AND DEFINED xbe_sdk_SOURCE_DIR)
+    set(_winsock_h ${SDK}/harness/compat/winsock2.h)
+    if(EXISTS ${_winsock_h})
+        file(READ ${_winsock_h} _winsock_src)
+        if(_winsock_src MATCHES "BLACK_J1MINI_RECVFROM_PATCH")
+            message(STATUS "J1 mini: SDK winsock2.h recvfrom patch already applied")
+        elseif(_winsock_src MATCHES "ssize_t r = ::recvfrom\\(s, b, size_t\\(len\\), f, a, &n\\);")
+            string(REPLACE
+                "ssize_t r = ::recvfrom(s, b, size_t(len), f, a, &n);"
+                "/* BLACK_J1MINI_RECVFROM_PATCH: ::recvfrom ambiguous under bionic fortify; raw syscall */ ssize_t r = ssize_t(syscall(SYS_recvfrom, s, b, size_t(len), f, a, &n));"
+                _winsock_src "${_winsock_src}")
+            string(PREPEND _winsock_src "#include <sys/syscall.h>\n#include <unistd.h>\n")
+            file(WRITE ${_winsock_h} "${_winsock_src}")
+            message(STATUS "J1 mini: patched SDK winsock2.h recvfrom ambiguity for bionic")
+        else()
+            message(WARNING "J1 mini: SDK winsock2.h has no known recvfrom pattern to patch; "
+                            "armv7 compile may fail there on the ambiguous ::recvfrom call. "
+                            "Inspect ${_winsock_h} around recvfrom and update the patch.")
+        endif()
+    else()
+        message(WARNING "J1 mini: ${_winsock_h} not found; recvfrom patch skipped")
+    endif()
+endif()
+
 if(BLACK_HAVE_GAME)
     file(STRINGS ${REPO}/config/game.toml GAME_PARTITIONS REGEX "^partitions *=")
     string(REGEX MATCH "[0-9]+" GAME_PARTITIONS "${GAME_PARTITIONS}")
