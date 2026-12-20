@@ -83,3 +83,9 @@ extern "C" const void* const X86FuncMappings[] = {nullptr};
 extern "C" const void* const X86Continuations[] = {nullptr};
 extern "C" void __imp__sub_10010(X86Context&, unsigned char*) { StubGuest("__imp__sub_10010"); }
 extern "C" void __imp__sub_10020(X86Context&, unsigned char*) { StubGuest("__imp__sub_10020"); }
+// run 21: guest wrappers for the SYM added in ciclo3
+extern "C" void __imp__sub_105E0(X86Context&, unsigned char*) { StubGuest("__imp__sub_105E0"); }
+extern "C" void __imp__sub_105F0(X86Context&, unsigned char*) { StubGuest("__imp__sub_105F0"); }
+extern "C" void __imp__sub_10600(X86Context&, unsigned char*) { StubGuest("__imp__sub_10600"); }
+extern "C" void __imp__sub_10610(X86Context&, unsigned char*) { StubGuest("__imp__sub_10610"); }
+extern "C" void __imp__sub_10620(X86Context&, unsigned char*) { StubGuest("__imp__sub_10620"); }
