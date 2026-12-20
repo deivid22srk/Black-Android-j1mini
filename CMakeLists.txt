@@ -409,6 +409,22 @@ FetchContent_Declare(glslang GIT_REPOSITORY https://github.com/KhronosGroup/glsl
 FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0 GIT_SHALLOW TRUE)
 FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG v1.91.0 GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(glslang tomlplusplus imgui)
+if(BLACK_GLES2)
+    # HLSL -> SPIR-V (glslang, already linked) -> GLSL ES 1.00 (SPIRV-Cross) at runtime in
+    # native/gles2_backend.cpp: the finite menu shader set first, fallback stays for failures.
+    set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_MSL OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+    FetchContent_Declare(spirv_cross GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Cross.git
+                         GIT_TAG vulkan-sdk-1.3.290.0 GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(spirv_cross)
+endif()
 
 # the SDK's runtime but its Windows parts, and those the game replaces (src/sound, src/d3d)
 file(GLOB RUNTIME_SOURCES ${SDK}/runtime/*/*.cpp)
@@ -439,7 +455,8 @@ else()
 endif()
 # compat/ for the SDK's x86 header, the SDK harness's for the Winsock and DXGI names its portable runtime uses
 target_include_directories(main PRIVATE ${NATIVE}/compat ${SDK}/harness/compat ${NATIVE} ${GAME} ${SDK}/runtime ${GEN}
-                           ${CMAKE_CURRENT_BINARY_DIR} ${glslang_SOURCE_DIR})
+                           ${CMAKE_CURRENT_BINARY_DIR} ${glslang_SOURCE_DIR}
+                           $<$<BOOL:${BLACK_GLES2}>:${spirv_cross_SOURCE_DIR}>)
 target_include_directories(main SYSTEM PRIVATE ${imgui_SOURCE_DIR})
 # toml++ headers explicitly: the OBJECT probe never links tomlplusplus::tomlplusplus (link block
 # below is SHARED-only), so its INTERFACE include dir never reached game_info.cpp (run 10)
@@ -459,6 +476,8 @@ set_source_files_properties(${GEN_SOURCES} PROPERTIES
     COMPILE_OPTIONS "-O2;-w;-fno-strict-aliasing;-fsigned-char")
 if(NOT BLACK_GLES2)
     set_source_files_properties(${NATIVE}/vk_shader.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_HLSL)
+else()
+    set_source_files_properties(${NATIVE}/gles2_backend.cpp PROPERTIES COMPILE_DEFINITIONS ENABLE_HLSL)
 endif()
 set_source_files_properties(${NATIVE}/game_files.cpp PROPERTIES
     COMPILE_DEFINITIONS "EUROPE_PATCH=\"${GAME}/common/europe.patch\""
@@ -466,7 +485,8 @@ set_source_files_properties(${NATIVE}/game_files.cpp PROPERTIES
 if(NOT BLACK_COMPILE_ONLY)
     if(BLACK_GLES2)
         target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang
-                              glslang-default-resource-limits EGL GLESv2 android log)
+                              glslang-default-resource-limits spirv-cross-glsl spirv-cross-core
+                              EGL GLESv2 android log)
     else()
         target_link_libraries(main PRIVATE SDL3::SDL3 tomlplusplus::tomlplusplus glslang
                               glslang-default-resource-limits vulkan android log)
