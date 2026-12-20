@@ -396,7 +396,7 @@ std::string SpirvToGlslEs(const std::vector<uint32_t>& spirv, bool vertex) {
         for (auto& ubo : resources.uniform_buffers) compiler.flatten_buffer_block(ubo.id);
         compiler.build_combined_image_samplers();
         for (auto& remap : compiler.get_combined_image_samplers()) {
-            uint32_t binding = compiler.get_decoration(remap.texture_id, spv::DecorationBinding);
+            uint32_t binding = compiler.get_decoration(remap.image_id, spv::DecorationBinding);
             char name[16];
             std::snprintf(name, sizeof(name), "tex%u", binding & 3);
             compiler.set_name(remap.combined_id, name);
