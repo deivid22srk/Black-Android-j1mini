@@ -2615,10 +2615,6 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             glDrawElements(GlTopology(a), GLsizei(a.index_count),
                            a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, idx);
         }
-
-            glDrawElements(GlTopology(a), GLsizei(a.index_count),
-                           a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, idx);
-        }
     } else {
         glDrawArrays(GlTopology(a), 0, GLsizei(a.draw_count));
     }
