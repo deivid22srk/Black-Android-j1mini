@@ -1217,6 +1217,10 @@ private:
     // it targets a different RT in the same present interval.
     std::unordered_map<uint64_t, uint32_t> seen_draws_;
     uint64_t skip_dup_ = 0;
+    // full-39: triangle decimation for large opaque draws (VS-bound Mali-400)
+    std::vector<uint32_t> dec_[3];
+    int dec_ring_ = 0;
+    uint64_t dec_idx_saved_ = 0;
     uint64_t vbytes_ = 0, ibytes_ = 0;
     uint64_t tex_uploads_ = 0, tex_upload_bytes_ = 0, target_uploads_ = 0;
     void BindFboRaw(GLuint fbo) {
@@ -2550,8 +2554,30 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         const uint8_t* idx = static_cast<const uint8_t*>(a.index_src) +
                              size_t(a.base_vertex) * (a.index16 ? 2 : 4);
-        glDrawElements(GlTopology(a), GLsizei(a.index_count),
-                       a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, idx);
+        // full-39: halve triangles of large opaque draws; the vertex shader
+        // (skinning+lighting, ~145k idx/f in prog28 alone) is the wall
+        if (a.topology == Topology::Triangles && !a.strip && a.index_count >= 300 &&
+            !SimpleState(s, kMBlendEnable)) {
+            auto& dec = dec_[dec_ring_];
+            size_t at = dec.size();
+            uint32_t tris = a.index_count / 3;
+            dec.resize(at + size_t(tris - tris / 2) * 3);
+            uint32_t* dst = dec.data() + at;
+            for (uint32_t t = 0; t < tris; t += 2) {
+                for (int k = 0; k < 3; k++) {
+                    uint32_t v;
+                    if (a.index16) { uint16_t h; std::memcpy(&h, idx + size_t(t * 3 + k) * 2, 2); v = h; }
+                    else std::memcpy(&v, idx + size_t(t * 3 + k) * 4, 4);
+                    *dst++ = v;
+                }
+            }
+            dec_idx_saved_ += a.index_count - uint32_t(dst - (dec.data() + at));
+            glDrawElements(GL_TRIANGLES, GLsizei(dst - (dec.data() + at)),
+                           GL_UNSIGNED_INT, dec.data() + at);
+        } else {
+            glDrawElements(GlTopology(a), GLsizei(a.index_count),
+                           a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, idx);
+        }
     } else {
         glDrawArrays(GlTopology(a), 0, GLsizei(a.draw_count));
     }
@@ -2828,6 +2854,8 @@ void Gles2Backend::Present(const Surface& front) {
     if (presents_ == 0) LOGI("gles2: first Present, foreground %d", int(host::Foreground()));
     front_data_ = front.data;
     seen_draws_.clear();
+    dec_ring_ = (dec_ring_ + 1) % 3;
+    dec_[dec_ring_].clear();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
