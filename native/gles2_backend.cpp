@@ -212,7 +212,8 @@ void ReadGuestPoint(uint32_t points, uint32_t i, int32_t& x, int32_t& y) {
 // flat fallback program below: geometry, state, targets and present all run for real, the picture
 // is flat magenta, and the log says why. Nothing here pretends to be the game's shading.
 
-struct GlUniform { GLint loc = -1; GLint size = 0; GLenum type = 0; std::string name; };
+struct GlUniform { GLint loc = -1; GLint size = 0; GLenum type = 0; std::string name;
+    int src_kind = -2; };  // full-42: uniform source resolved once at link time (-1 skip)
 struct GlProgram {
     GLuint prog = 0;
     std::vector<GlUniform> uniforms;
@@ -796,72 +797,87 @@ bool NameHasToken(const std::string& name, const char* token) {
 }
 
 void UploadUniforms(const GlProgram& p, const State& s, const DrawConstants& c) {
-    struct Entry { const char* token; UniformSource src; };
-    const Entry entries[] = {
-        {"VC", {s.vsc.data()->data(), 192, false}},
-        {"DC", {reinterpret_cast<const float*>(&c), 131, false}},
-        {"c", {s.vsc.data()->data(), 192, false}},
-        {"surf", {c.surf, 1, false}},       {"fogp", {c.fog, 1, false}},
-        {"fogcolor", {c.fog_color, 1, false}}, {"misc", {c.misc, 1, false}},
-        {"pc", {c.pc[0], 18, false}},       {"tfactor", {c.tfactor, 1, false}},
-        {"texsize", {c.texsize[0], 4, false}}, {"bumpmat", {c.bump[0], 4, false}},
-        {"bumplum", {c.bumpl[0], 4, false}}, {"wvp", {c.wvp, 4, true}},
-        {"ext", {c.ext, 1, false}},         {"spread", {c.spread[0], 4, false}},
-        {"wv", {c.wv, 4, true}},            {"wvn", {c.wvn, 4, true}},
-        {"tm", {c.tm[0], 16, true}},        {"mat", {c.mat[0], 5, false}},
-        {"amb", {c.amb, 1, false}},         {"lt", {c.lt[0][0], 56, false}},
-        {"rtshift", {c.rtshift, 1, false}},
-    };
-    for (const auto& u : p.uniforms) {
-        if (u.loc < 0) continue;
-        // samplers tex0..tex3 (and the fallback's t0..t3) bind to their stage unit
-        // full-36: sampler units are set once in Draw's texbind loop via loc_tex;
-        // resending glUniform1i here cost 4 driver calls per draw for nothing
-        bool sampler = false;
-        for (int i = 0; i < 4 && !sampler; i++) {
-            char tex[8], t[4];
-            std::snprintf(tex, sizeof(tex), "tex%d", i);
-            std::snprintf(t, sizeof(t), "t%d", i);
-            sampler = NameHasToken(u.name, tex) || u.name == t;
+    // full-42: source kind per uniform is resolved once (src_kind) instead of
+    // snprintf + token scans over 22 entries for every uniform of every draw
+    struct Src { const float* data; int vec4s; bool matrix; };
+    auto source = [&](int kind) -> Src {
+        switch (kind) {
+            case 0: return {s.vsc.data()->data(), 192, false};       // VC / c
+            case 1: return {reinterpret_cast<const float*>(&c), 131, false};  // DC
+            case 2: return {c.surf, 1, false};
+            case 3: return {c.fog, 1, false};
+            case 4: return {c.fog_color, 1, false};
+            case 5: return {c.misc, 1, false};
+            case 6: return {c.pc[0], 18, false};
+            case 7: return {c.tfactor, 1, false};
+            case 8: return {c.texsize[0], 4, false};
+            case 9: return {c.bump[0], 4, false};
+            case 10: return {c.bumpl[0], 4, false};
+            case 11: return {c.wvp, 4, true};
+            case 12: return {c.ext, 1, false};
+            case 13: return {c.spread[0], 4, false};
+            case 14: return {c.wv, 4, true};
+            case 15: return {c.wvn, 4, true};
+            case 16: return {c.tm[0], 16, true};
+            case 17: return {c.mat[0], 5, false};
+            case 18: return {c.amb, 1, false};
+            case 19: return {c.lt[0][0], 56, false};
+            case 20: return {c.rtshift, 1, false};
+            default: return {nullptr, 0, false};
         }
-        if (sampler) continue;
-        if (u.name == "u_surf") continue;  // fallback only, set by the caller
-        for (const auto& e : entries) {
-            if (!NameHasToken(u.name, e.token)) continue;
-            int count = std::min(u.size, e.src.matrix ? e.src.vec4s / 4 : e.src.vec4s);
-            if (count <= 0) break;
-            std::vector<float>* cache = nullptr;
-            if (!std::strcmp(e.token, "VC") || !std::strcmp(e.token, "c")) cache = &p.last_vc;
-            else if (!std::strcmp(e.token, "DC")) cache = &p.last_dc;
-            else {
-                for (auto& kv : p.last_other)
-                    if (kv.first == u.loc) { cache = &kv.second; break; }
-                if (!cache) { p.last_other.push_back({u.loc, {}}); cache = &p.last_other.back().second; }
+    };
+    for (auto& u : const_cast<std::vector<GlUniform>&>(p.uniforms)) {
+        if (u.loc < 0) continue;
+        if (u.src_kind == -2) {
+            u.src_kind = -1;
+            bool sampler = false;
+            for (int i = 0; i < 4 && !sampler; i++) {
+                char tex[8], t[4];
+                std::snprintf(tex, sizeof(tex), "tex%d", i);
+                std::snprintf(t, sizeof(t), "t%d", i);
+                sampler = NameHasToken(u.name, tex) || u.name == t;
             }
-            int vec4s = e.src.matrix ? count * 4 : count;
-            if (cache->size() == size_t(vec4s) * 4) {
-                // full-36: upload only the changed vec4 runs. Per-object draws
-                // touch a handful of VC rows (matrices); resending all 192+131
-                // vec4 per draw was ~25ms/frame of driver work in gameplay.
-                if (!std::memcmp(cache->data(), e.src.data, size_t(vec4s) * 16)) break;
-                for (int v = 0; v < vec4s;) {
-                    if (!std::memcmp(cache->data() + v * 4, e.src.data + v * 4, 16)) { v++; continue; }
-                    int run = v;
-                    while (run < vec4s &&
-                           std::memcmp(cache->data() + run * 4, e.src.data + run * 4, 16)) run++;
-                    if (e.src.matrix && (v % 4 == 0) && ((run - v) % 4 == 0))
-                        glUniformMatrix4fv(u.loc + v / 4, (run - v) / 4, GL_FALSE, e.src.data + v * 4);
-                    else
-                        glUniform4fv(u.loc + v, run - v, e.src.data + v * 4);
-                    v = run;
-                }
-            } else if (e.src.matrix) {
-                glUniformMatrix4fv(u.loc, count, GL_FALSE, e.src.data);
-            } else {
-                glUniform4fv(u.loc, count, e.src.data);
+            if (sampler || u.name == "u_surf") continue;
+            static const char* tokens[] = {"VC", "DC", "surf", "fogp", "fogcolor", "misc",
+                "pc", "tfactor", "texsize", "bumpmat", "bumplum", "wvp", "ext", "spread",
+                "wv", "wvn", "tm", "mat", "amb", "lt", "rtshift"};
+            for (int k = 0; k < 21; k++)
+                if (NameHasToken(u.name, tokens[k])) { u.src_kind = k; break; }
+            if (u.src_kind < 0 && NameHasToken(u.name, "c")) u.src_kind = 0;
+        }
+        if (u.src_kind < 0) continue;
+        Src src = source(u.src_kind);
+        int count = std::min<int>(u.size, src.matrix ? src.vec4s / 4 : src.vec4s);
+        if (count <= 0) continue;
+        std::vector<float>* cache = nullptr;
+        if (u.src_kind == 0) cache = &p.last_vc;
+        else if (u.src_kind == 1) cache = &p.last_dc;
+        else {
+            for (auto& kv : p.last_other)
+                if (kv.first == u.loc) { cache = &kv.second; break; }
+            if (!cache) { p.last_other.push_back({u.loc, {}}); cache = &p.last_other.back().second; }
+        }
+        int vec4s = src.matrix ? count * 4 : count;
+        if (cache->size() == size_t(vec4s) * 4) {
+            if (!std::memcmp(cache->data(), src.data, size_t(vec4s) * 16)) continue;
+            for (int v = 0; v < vec4s;) {
+                if (!std::memcmp(cache->data() + v * 4, src.data + v * 4, 16)) { v++; continue; }
+                int run = v;
+                while (run < vec4s &&
+                       std::memcmp(cache->data() + run * 4, src.data + run * 4, 16)) run++;
+                if (src.matrix && (v % 4 == 0) && ((run - v) % 4 == 0))
+                    glUniformMatrix4fv(u.loc + v / 4, (run - v) / 4, GL_FALSE, src.data + v * 4);
+                else
+                    glUniform4fv(u.loc + v, run - v, src.data + v * 4);
+                std::memcpy(cache->data() + v * 4, src.data + v * 4, size_t(run - v) * 16);
+                v = run;
             }
-            cache->assign(e.src.data, e.src.data + size_t(vec4s) * 4);
-            break;
+        } else if (src.matrix) {
+            glUniformMatrix4fv(u.loc, count, GL_FALSE, src.data);
+            cache->assign(src.data, src.data + size_t(vec4s) * 4);
+        } else {
+            glUniform4fv(u.loc, count, src.data);
+            cache->assign(src.data, src.data + size_t(vec4s) * 4);
         }
     }
 }
@@ -1471,12 +1487,15 @@ void Gles2Backend::BindTargetFbo(Target* color, Target* depth) {
         GLint want_stencil = (depth && depth->depth_rb && depth->stencil) ? GLint(depth->depth_rb) : 0;
         // attachments live on the FBO object and survive binds; caching them per
         // target (not per bind) stops the depth re-attach after every Present
-        if (color->attached_depth_rb != want_depth) {
+        // full-42: never detach depth/stencil once attached — detaching and
+        // re-attaching 6x/frame flushes Mali tiles; depth/stencil tests are
+        // already gated by fixed state when the guest has no DS bound
+        if (want_depth && color->attached_depth_rb != want_depth) {
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, GLuint(want_depth));
             color->attached_depth_rb = want_depth;
             depth_attaches_++;
         }
-        if (color->attached_stencil_rb != want_stencil) {
+        if (want_stencil && color->attached_stencil_rb != want_stencil) {
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, GLuint(want_stencil));
             color->attached_stencil_rb = want_stencil;
             depth_attaches_++;
@@ -2255,8 +2274,10 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     // full-40 batching: identical consecutive opaque indexed draws merge
     uint64_t batch_sig = 0;
-    bool batchable = a.index_count && a.topology == Topology::Triangles && !a.strip &&
-                     !SimpleState(s, kMBlendEnable);
+    // full-42: batching measured batched=0 in gameplay (full-41) — no two
+    // consecutive opaque draws share VC/textures/buffers, so the signature
+    // hash + index copy into dec_ was pure per-draw overhead. Disabled.
+    bool batchable = false;
     if (batchable) {
         batch_sig = Hash(s.vsc.data(), sizeof(s.vsc));
         batch_sig = Hash(s.rs.data(), sizeof(s.rs), batch_sig);
@@ -2320,33 +2341,8 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // driver cost on the Mali-400; census everything else by rt/prog/state
     if (!SimpleState(s, kMColorWriteEnable) && !SimpleState(s, kMZWriteEnable) &&
         !s.rs[kRsStencilEnable]) { skip_noop_++; return; }
-    {
-        uint64_t ck = uint64_t(rt ? rt->data : 0) | (uint64_t(prog->prog & 0xFFF) << 32) |
-                      (uint64_t(SimpleState(s, kMBlendEnable) & 1) << 44) |
-                      (uint64_t(SimpleState(s, kMDestBlend) & 7) << 45) |
-                      (uint64_t(SimpleState(s, kMColorWriteEnable) ? 1 : 0) << 48) |
-                      (uint64_t(SimpleState(s, kMZWriteEnable) ? 1 : 0) << 49) |
-                      (uint64_t((rt ? rt->gw : 0) / 80) << 50);
-        Census& ce = census_[ck];
-        ce.draws++; ce.idx += a.index_count ? a.index_count : a.draw_count;
-    }
-    {
-        uint64_t sig = Hash(s.vsc.data(), sizeof(s.vsc));
-        sig = Hash(&prog->prog, sizeof(prog->prog), sig);
-        uint32_t dcnt[3] = {prim, count, a.index_count};
-        sig = Hash(dcnt, sizeof(dcnt), sig);
-        for (uint32_t i = 0; i < a.buffer_count; i++) {
-            sig = Hash(&a.buffers[i].src, sizeof(a.buffers[i].src), sig);
-            sig = Hash(&a.buffers[i].bytes, sizeof(a.buffers[i].bytes), sig);
-        }
-        uint32_t rtdata = rt ? rt->data : 0;
-        auto it = seen_draws_.find(sig);
-        if (it != seen_draws_.end() && it->second != rtdata && rtdata) {
-            skip_dup_++;
-            return;
-        }
-        if (it == seen_draws_.end()) seen_draws_[sig] = rtdata;
-    }
+    // full-42: census/seen-dup hashing removed (instrumentation answered;
+    // unordered_map + full-VC hash per draw was setup overhead)
     GuestExtent size;
     SurfaceSize(rt ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
