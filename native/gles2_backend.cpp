@@ -1571,6 +1571,35 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
                          d.format, d.width, d.height, amin, amax, int(opaque));
                 }
             }
+            // full-31 instrumentation: full-30 proved guest UV 0..1, DC[23].zw=0,
+            // tm0 identity, alpha intact, addr 3/3 and force-clamp, yet the logo
+            // still reads ACK BLA. Dump the decoded texels (pre-flip, BGRA rows
+            // as DecodeDxt produced them) once per data address: if the PPM is
+            // already rotated, the data/upload is the cause; if it reads BLACK,
+            // the UV path between attribute and sampler is.
+            if (l == 0 && f == 0 && fi.compressed && w <= 512 && h <= 512) {
+                static uint32_t dumped[8] = {};
+                static int dumped_n = 0;
+                bool seen = false;
+                for (int i = 0; i < dumped_n; i++) seen |= dumped[i] == d.data;
+                if (!seen && dumped_n < 8) {
+                    dumped[dumped_n++] = d.data;
+                    char path[128];
+                    std::snprintf(path, sizeof(path), "/sdcard/black-tex-%02X-%ux%u-%08X.ppm",
+                                  d.format, w, h, d.data);
+                    if (FILE* fp = std::fopen(path, "wb")) {
+                        std::fprintf(fp, "P6\n%u %u\n255\n", w, h);
+                        for (uint32_t y = 0; y < h; y++)
+                            for (uint32_t x = 0; x < w; x++) {
+                                const uint8_t* c = rows + size_t(y) * row_pitch + size_t(x) * 4;
+                                uint8_t rgb[3] = {c[2], c[1], c[0]};  // BGRA -> RGB
+                                std::fwrite(rgb, 1, 3, fp);
+                            }
+                        std::fclose(fp);
+                        LOGI("gles2: tex dumped %s", path);
+                    }
+                }
+            }
             if (opaque && !fi.depth) {
                 if (reuse && tx.up_internal == GL_RGB)
                     glTexSubImage2D(face, 0, 0, 0, GLsizei(w), GLsizei(h), GL_RGB,
@@ -2099,6 +2128,21 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
              s.vsc[0][0], s.vsc[0][1], s.vsc[0][2], s.vsc[0][3],
              s.vsc[191][0], s.vsc[191][1], s.vsc[191][2], s.vsc[191][3],
              s.vsc[190][0], s.vsc[190][1], s.vsc[190][2], s.vsc[190][3]);
+        // full-31: per-vertex pos/UV pairing for small draws (the logo is 12
+        // verts; ranges alone cannot show a scrambled pairing)
+        if (a.draw_count && a.draw_count <= 16 && (a.regs & 3) == 3) {
+            for (uint32_t v = 0; v < a.draw_count; v++) {
+                float xy[2][2] = {};
+                for (int r = 0; r < 2; r++) {
+                    const VertexElement& e = a.elements[size_t(r)];
+                    const VertexBuffer& vb = a.buffers[e.buffer];
+                    if (vb.src && vb.stride)
+                        std::memcpy(xy[r], vb.src + size_t(v) * vb.stride + e.offset, 8);
+                }
+                LOGI("gles2: sample vert %u pos %.1f,%.1f uv %.4f,%.4f", v, xy[0][0], xy[0][1],
+                     xy[1][0], xy[1][1]);
+            }
+        }
     }
     auto texbind_t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 4; i++) {
@@ -2108,6 +2152,20 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         if (prog->loc_tex[i] >= 0) glUniform1i(prog->loc_tex[i], i);
     }
     glActiveTexture(GL_TEXTURE0);
+    if (presents_ == sample_frame_) {
+        // full-31: read back what the GPU actually has: DC[23] (texsize0, the
+        // FS adds .zw to the UV) and tex0's wrap mode (force-clamp vs a stale
+        // sampler-cache hit leaving the GL default REPEAT)
+        GLint dc23_loc = glGetUniformLocation(prog->prog, "DC[23]");
+        float dc23[4] = {-9, -9, -9, -9};
+        if (dc23_loc >= 0) glGetUniformfv(prog->prog, dc23_loc, dc23);
+        GLint wrap_s = 0, wrap_t = 0, bound = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, &wrap_s);
+        glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, &wrap_t);
+        LOGI("gles2: sample gl dc23loc %d dc23 %.3f,%.3f,%.5f,%.5f tex0id %u bound %d wrap %04X/%04X",
+             dc23_loc, dc23[0], dc23[1], dc23[2], dc23[3], stages.tex[0], bound, wrap_s, wrap_t);
+    }
     t_texbind_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - texbind_t0).count();
 
     auto vup_t0 = std::chrono::steady_clock::now();
