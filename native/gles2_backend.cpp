@@ -1221,6 +1221,17 @@ private:
     std::vector<uint32_t> dec_[3];
     int dec_ring_ = 0;
     uint64_t dec_idx_saved_ = 0;
+    // full-40: batch consecutive identical opaque draws into one glDrawElements
+    uint64_t batch_sig_ = 0;
+    size_t batch_at_ = 0;
+    uint32_t batch_count_ = 0, batch_draws_ = 0;
+    uint64_t batched_ = 0;
+    void FlushBatch() {
+        if (!batch_count_) return;
+        glDrawElements(GL_TRIANGLES, GLsizei(batch_count_), GL_UNSIGNED_INT,
+                       dec_[dec_ring_].data() + batch_at_);
+        batch_count_ = 0; batch_draws_ = 0; batch_sig_ = 0;
+    }
     uint64_t vbytes_ = 0, ibytes_ = 0;
     uint64_t tex_uploads_ = 0, tex_upload_bytes_ = 0, target_uploads_ = 0;
     void BindFboRaw(GLuint fbo) {
@@ -2242,6 +2253,41 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         return;
     }
 
+    // full-40 batching: identical consecutive opaque indexed draws merge
+    uint64_t batch_sig = 0;
+    bool batchable = a.index_count && a.topology == Topology::Triangles && !a.strip &&
+                     !SimpleState(s, kMBlendEnable);
+    if (batchable) {
+        batch_sig = Hash(s.vsc.data(), sizeof(s.vsc));
+        batch_sig = Hash(s.rs.data(), sizeof(s.rs), batch_sig);
+        batch_sig = Hash(s.tss.data(), sizeof(s.tss), batch_sig);
+        batch_sig = Hash(s.textures.data(), sizeof(s.textures), batch_sig);
+        batch_sig = Hash(s.palettes.data(), sizeof(s.palettes), batch_sig);
+        uint32_t ids[4] = {s.vs_handle, s.rt.data, s.zs.data, a.regs};
+        batch_sig = Hash(ids, sizeof(ids), batch_sig);
+        batch_sig = Hash(&s.viewport, sizeof(s.viewport), batch_sig);
+        for (uint32_t i = 0; i < a.buffer_count; i++) {
+            batch_sig = Hash(&a.buffers[i].src, sizeof(a.buffers[i].src), batch_sig);
+            uint32_t bb[2] = {a.buffers[i].bytes, a.buffers[i].stride};
+            batch_sig = Hash(bb, sizeof(bb), batch_sig);
+        }
+        if (batch_count_ && batch_sig == batch_sig_) {
+            const uint8_t* idx = static_cast<const uint8_t*>(a.index_src) +
+                                 size_t(a.base_vertex) * (a.index16 ? 2 : 4);
+            auto& dec = dec_[dec_ring_];
+            size_t at = dec.size();
+            dec.resize(at + a.index_count);
+            for (uint32_t k = 0; k < a.index_count; k++) {
+                if (a.index16) { uint16_t h; std::memcpy(&h, idx + size_t(k) * 2, 2); dec[at + k] = h; }
+                else std::memcpy(&dec[at + k], idx + size_t(k) * 4, 4);
+            }
+            batch_count_ += a.index_count;
+            batch_draws_++;
+            batched_++;
+            return;
+        }
+    }
+    FlushBatch();
     auto setup_t0 = std::chrono::steady_clock::now();
     Target* rt = EnsureTarget(s.rt, false);
     Target* ds = s.rs[kRsZEnable] || s.rs[kRsStencilEnable] ? EnsureTarget(s.zs, true) : nullptr;
@@ -2554,27 +2600,22 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         const uint8_t* idx = static_cast<const uint8_t*>(a.index_src) +
                              size_t(a.base_vertex) * (a.index16 ? 2 : 4);
-        // full-39: halve triangles of large opaque draws; the vertex shader
-        // (skinning+lighting, ~145k idx/f in prog28 alone) is the wall
-        if (a.topology == Topology::Triangles && !a.strip && a.index_count >= 300 &&
-            !SimpleState(s, kMBlendEnable)) {
+        if (batchable) {
             auto& dec = dec_[dec_ring_];
-            size_t at = dec.size();
-            uint32_t tris = a.index_count / 3;
-            dec.resize(at + size_t(tris - tris / 2) * 3);
-            uint32_t* dst = dec.data() + at;
-            for (uint32_t t = 0; t < tris; t += 2) {
-                for (int k = 0; k < 3; k++) {
-                    uint32_t v;
-                    if (a.index16) { uint16_t h; std::memcpy(&h, idx + size_t(t * 3 + k) * 2, 2); v = h; }
-                    else std::memcpy(&v, idx + size_t(t * 3 + k) * 4, 4);
-                    *dst++ = v;
-                }
+            batch_at_ = dec.size();
+            dec.resize(batch_at_ + a.index_count);
+            for (uint32_t k = 0; k < a.index_count; k++) {
+                if (a.index16) { uint16_t h; std::memcpy(&h, idx + size_t(k) * 2, 2); dec[batch_at_ + k] = h; }
+                else std::memcpy(&dec[batch_at_ + k], idx + size_t(k) * 4, 4);
             }
-            dec_idx_saved_ += a.index_count - uint32_t(dst - (dec.data() + at));
-            glDrawElements(GL_TRIANGLES, GLsizei(dst - (dec.data() + at)),
-                           GL_UNSIGNED_INT, dec.data() + at);
+            batch_sig_ = batch_sig;
+            batch_count_ = a.index_count;
+            batch_draws_ = 1;
         } else {
+            glDrawElements(GlTopology(a), GLsizei(a.index_count),
+                           a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, idx);
+        }
+
             glDrawElements(GlTopology(a), GLsizei(a.index_count),
                            a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, idx);
         }
@@ -2593,6 +2634,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
 void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
                          float z, uint32_t stencil) {
+    FlushBatch();
     fixed_state_valid_ = false; vp_valid_ = false;  // full-36 cache invalidation
     if (!MakeCurrent()) return;
     if (++clears_ == 1) LOGI("gles2: first Clear flags %u colour %08X", flags, color);
@@ -2644,6 +2686,7 @@ void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
 
 void Gles2Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
                         uint32_t dst_points) {
+    FlushBatch();
     fixed_state_valid_ = false; vp_valid_ = false;  // full-36 cache invalidation
     if (!MakeCurrent()) return;
     if (++copies_ == 1) LOGI("gles2: first Copy");
@@ -2847,6 +2890,7 @@ void Gles2Backend::ApplySettings() {
 }
 
 void Gles2Backend::Present(const Surface& front) {
+    FlushBatch();
     fixed_state_valid_ = false; vp_valid_ = false; bound_tex_[0]=bound_tex_[1]=bound_tex_[2]=bound_tex_[3]=0;
     ScopedMs present_timer(&t_present_ms_);
     present_calls_++;
@@ -2984,8 +3028,8 @@ void Gles2Backend::MaybeDiag() {
         std::vector<std::pair<uint64_t, Census>> rows(census_.begin(), census_.end());
         std::sort(rows.begin(), rows.end(),
                   [](auto& a, auto& b) { return a.second.idx > b.second.idx; });
-        LOGI("gles2: census front %08X dup_skip %llu lightmax amb %.3f,%.3f,%.3f mat %.3f,%.3f,%.3f",
-             front_data_, (unsigned long long)skip_dup_, light_max_[0], light_max_[1],
+        LOGI("gles2: census front %08X batched %llu lightmax amb %.3f,%.3f,%.3f mat %.3f,%.3f,%.3f",
+             front_data_, (unsigned long long)batched_, light_max_[0], light_max_[1],
              light_max_[2], light_max_[4], light_max_[5], light_max_[6]);
         for (size_t i = 0; i < rows.size() && i < 14; i++)
             LOGI("gles2: census rt %08X gw~%llu prog %llu flags %llX draws %.1f/f idx %.0f/f",
@@ -2993,7 +3037,7 @@ void Gles2Backend::MaybeDiag() {
                  (unsigned long long)((rows[i].first >> 32) & 0xFFF),
                  (unsigned long long)((rows[i].first >> 44) & 0x3F), rows[i].second.draws / frames,
                  rows[i].second.idx / frames);
-        census_.clear(); skip_noop_ = 0; skip_dup_ = 0;
+        census_.clear(); skip_noop_ = 0; skip_dup_ = 0; batched_ = 0;
         for (float& v : light_max_) v = 0;
     }
     t_draw_ms_ = t_present_ms_ = t_swap_ms_ = t_ui_ms_ = 0;
