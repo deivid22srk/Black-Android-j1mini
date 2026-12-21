@@ -1563,9 +1563,14 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
                     amax = std::max(amax, c[3]);
                 }
             }
-            if (l == 0 && f == 0)
-                LOG_FIRST(12, "gles2: tex alpha fmt %02X %ux%u amin %u amax %u opaque %d",
-                          d.format, d.width, d.height, amin, amax, int(opaque));
+            if (l == 0 && f == 0 && (d.format == 0x0E || d.format == 0x0F || d.format == 0x12)) {
+                static uint32_t alpha_logged = 0;
+                if (!(alpha_logged & (1u << (d.format & 31)))) {
+                    alpha_logged |= 1u << (d.format & 31);
+                    LOGI("gles2: tex alpha fmt %02X %ux%u amin %u amax %u opaque %d",
+                         d.format, d.width, d.height, amin, amax, int(opaque));
+                }
+            }
             if (opaque && !fi.depth) {
                 if (reuse && tx.up_internal == GL_RGB)
                     glTexSubImage2D(face, 0, 0, 0, GLsizei(w), GLsizei(h), GL_RGB,
@@ -1806,24 +1811,16 @@ void HarmonizeUniformArrays(std::string& vs, std::string& fs) {
     fs = std::regex_replace(fs, var_decl, "varying mediump $1 $2;");
 }
 
-// PREP texto/logo (instrumentacao): the UV path lives in the translated
-// shaders (varying names/precision, DC/VC indexing, texture() argument), and
-// none of it is in the log today. Dump only the lines that can move a
-// texcoord, once per program attempt (the menu has 3 programs).
-void LogShaderLines(uint64_t key, const char* stage, const std::string& src) {
-    int lines = 0;
-    size_t at = 0;
-    while (at < src.size() && lines < 90) {
-        size_t nl = src.find('\n', at);
-        std::string line = src.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
-        at = nl == std::string::npos ? src.size() : nl + 1;
-        if (line.find("varying") != std::string::npos || line.find("attribute") != std::string::npos ||
-            line.find("uniform") != std::string::npos || line.find("texture") != std::string::npos ||
-            line.find("DC[") != std::string::npos || line.find("VC[") != std::string::npos) {
-            LOGI("gles2: glsl %016llx %s: %s", (unsigned long long)key, stage, line.c_str());
-            lines++;
-        }
-    }
+// full-30 instrumentation: the UV path lives in the translated shaders, but
+// logcat chatty ate the full-29 log dump (burst at program creation). Write
+// the full VS/FS to /sdcard/black-glsl/ instead; pull with adb after a test.
+void DumpShaderFiles(uint64_t key, const std::string& vs, const std::string& fs) {
+    char path[128];
+    std::snprintf(path, sizeof(path), "/sdcard/black-glsl-%016llx-vs.txt", (unsigned long long)key);
+    if (FILE* f = std::fopen(path, "w")) { std::fwrite(vs.data(), 1, vs.size(), f); std::fclose(f); }
+    std::snprintf(path, sizeof(path), "/sdcard/black-glsl-%016llx-fs.txt", (unsigned long long)key);
+    if (FILE* f = std::fopen(path, "w")) { std::fwrite(fs.data(), 1, fs.size(), f); std::fclose(f); }
+    LOGI("gles2: glsl dumped %016llx vs %zu fs %zu", (unsigned long long)key, vs.size(), fs.size());
 }
 
 GlProgram* Gles2Backend::EnsureProgram(const State& s, const Assembled& a, DrawShaders& sh,
@@ -1836,8 +1833,7 @@ GlProgram* Gles2Backend::EnsureProgram(const State& s, const Assembled& a, DrawS
     PixelKey pk = MakePixelKey(s, stages.info);
     std::string fs = TranslateHlsl(PixelHlsl(pk), false);
     HarmonizeUniformArrays(vs, fs);
-    LogShaderLines(key, "vs", vs);
-    LogShaderLines(key, "fs", fs);
+    DumpShaderFiles(key, vs, fs);
     LOGI("gles2: program attempt %016llx vs %zu fs %zu bytes DC %d/%d VC %d/%d",
          (unsigned long long)key, vs.size(), fs.size(), UniformArraySize(vs, "DC"),
          UniformArraySize(fs, "DC"), UniformArraySize(vs, "VC"), UniformArraySize(fs, "VC"));
@@ -2095,6 +2091,14 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
              int(stages.rt[0]), s.tss[0][kTssMinFilter], s.tss[0][kTssMagFilter],
              s.tss[0][kTssMipFilter], prog->prog, int(prog->translated));
         LogSampleAttribs(a);
+        LOGI("gles2: sample const texsize0 %.1f,%.1f,%.5f,%.5f tm0 %.4f,%.4f,%.4f,%.4f / %.4f,%.4f,%.4f,%.4f",
+             c.texsize[0][0], c.texsize[0][1], c.texsize[0][2], c.texsize[0][3],
+             c.tm[0][0], c.tm[0][1], c.tm[0][2], c.tm[0][3],
+             c.tm[0][4], c.tm[0][5], c.tm[0][6], c.tm[0][7]);
+        LOGI("gles2: sample vc0 %.4f,%.4f,%.4f,%.4f vc191 %.4f,%.4f,%.4f,%.4f vc190 %.4f,%.4f,%.4f,%.4f",
+             s.vsc[0][0], s.vsc[0][1], s.vsc[0][2], s.vsc[0][3],
+             s.vsc[191][0], s.vsc[191][1], s.vsc[191][2], s.vsc[191][3],
+             s.vsc[190][0], s.vsc[190][1], s.vsc[190][2], s.vsc[190][3]);
     }
     auto texbind_t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 4; i++) {
