@@ -80,7 +80,8 @@ constexpr uint32_t kUploadSize = 4u << 20;
 constexpr size_t kTextureBudget = 96u << 20;
 constexpr uint32_t kMaxTextureDim = 512;   // guest textures larger than this are box-downscaled on upload
 constexpr uint32_t kMaxTargetDim = 800;    // no target is rendered wider/taller than the panel's long side
-constexpr float kRenderScaleCap = 0.67f;   // of the guest size: 640x480 renders at ~429x322, then upscales
+constexpr float kRenderScaleCap = 0.50f;   // M5 full-36: 640x480 renders at 320x240 (was 0.67/429x322);
+// gameplay draw was ~265ms with gldraw 82-120ms on the Mali-400 fillrate wall, 44% fewer pixels
 
 // ---- the console's values as GL's (same tables as vulkan.cpp, GL enums instead of Vk)
 
@@ -217,10 +218,12 @@ struct GlProgram {
     std::vector<GlUniform> uniforms;
     bool translated = false;
     GLint loc_tex[4] = {-1, -1, -1, -1};
+    int tex_unit_set_[4] = {-1, -1, -1, -1};  // full-36: sampler unit already sent
     GLint loc_u_surf = -1;
     // last VC/DC bytes uploaded to this program: menu draws resend identical
     // constants, and glUniform4fv of 192 vec4 is driver work on the Mali
     mutable std::vector<float> last_vc, last_dc;
+    mutable std::vector<std::pair<GLint, std::vector<float>>> last_other;  // full-36
     // attribute locations by guest register, -1 when the program does not read that register
     int attr[16];
     GlProgram() { for (int& a : attr) a = -1; }
@@ -812,16 +815,14 @@ void UploadUniforms(const GlProgram& p, const State& s, const DrawConstants& c) 
     for (const auto& u : p.uniforms) {
         if (u.loc < 0) continue;
         // samplers tex0..tex3 (and the fallback's t0..t3) bind to their stage unit
+        // full-36: sampler units are set once in Draw's texbind loop via loc_tex;
+        // resending glUniform1i here cost 4 driver calls per draw for nothing
         bool sampler = false;
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 4 && !sampler; i++) {
             char tex[8], t[4];
             std::snprintf(tex, sizeof(tex), "tex%d", i);
             std::snprintf(t, sizeof(t), "t%d", i);
-            if (NameHasToken(u.name, tex) || u.name == t) {
-                glUniform1i(u.loc, i);
-                sampler = true;
-                break;
-            }
+            sampler = NameHasToken(u.name, tex) || u.name == t;
         }
         if (sampler) continue;
         if (u.name == "u_surf") continue;  // fallback only, set by the caller
@@ -832,12 +833,34 @@ void UploadUniforms(const GlProgram& p, const State& s, const DrawConstants& c) 
             std::vector<float>* cache = nullptr;
             if (!std::strcmp(e.token, "VC") || !std::strcmp(e.token, "c")) cache = &p.last_vc;
             else if (!std::strcmp(e.token, "DC")) cache = &p.last_dc;
-            if (cache && cache->size() == size_t(count) * 4 &&
-                !std::memcmp(cache->data(), e.src.data, size_t(count) * 16))
-                break;  // identical constants already in the program
-            if (e.src.matrix) glUniformMatrix4fv(u.loc, count, GL_FALSE, e.src.data);
-            else glUniform4fv(u.loc, count, e.src.data);
-            if (cache) cache->assign(e.src.data, e.src.data + size_t(count) * 4);
+            else {
+                for (auto& kv : p.last_other)
+                    if (kv.first == u.loc) { cache = &kv.second; break; }
+                if (!cache) { p.last_other.push_back({u.loc, {}}); cache = &p.last_other.back().second; }
+            }
+            int vec4s = e.src.matrix ? count * 4 : count;
+            if (cache->size() == size_t(vec4s) * 4) {
+                // full-36: upload only the changed vec4 runs. Per-object draws
+                // touch a handful of VC rows (matrices); resending all 192+131
+                // vec4 per draw was ~25ms/frame of driver work in gameplay.
+                if (!std::memcmp(cache->data(), e.src.data, size_t(vec4s) * 16)) break;
+                for (int v = 0; v < vec4s;) {
+                    if (!std::memcmp(cache->data() + v * 4, e.src.data + v * 4, 16)) { v++; continue; }
+                    int run = v;
+                    while (run < vec4s &&
+                           std::memcmp(cache->data() + run * 4, e.src.data + run * 4, 16)) run++;
+                    if (e.src.matrix && (v % 4 == 0) && ((run - v) % 4 == 0))
+                        glUniformMatrix4fv(u.loc + v / 4, (run - v) / 4, GL_FALSE, e.src.data + v * 4);
+                    else
+                        glUniform4fv(u.loc + v, run - v, e.src.data + v * 4);
+                    v = run;
+                }
+            } else if (e.src.matrix) {
+                glUniformMatrix4fv(u.loc, count, GL_FALSE, e.src.data);
+            } else {
+                glUniform4fv(u.loc, count, e.src.data);
+            }
+            cache->assign(e.src.data, e.src.data + size_t(vec4s) * 4);
             break;
         }
     }
@@ -1151,6 +1174,21 @@ private:
     GLuint cur_prog_ = 0;
     uint32_t attrib_mask_ = 0;
     std::unordered_map<uint64_t, uint64_t> sampler_cache_;
+    // M5 full-36 state caches: gameplay repeats identical fixed state, viewport,
+    // scissor and texture binds for most of ~550 draws/frame; each redundant GL
+    // call is Mali driver work. Invalidated wherever Blit/Clear/Copy/Present
+    // touch the same state behind Draw's back.
+    uint64_t fixed_state_key_ = 0;
+    bool fixed_state_valid_ = false;
+    int32_t vp_cache_[8] = {};
+    bool vp_valid_ = false;
+    GLuint bound_tex_[4] = {};
+    GLenum bound_tex_target_[4] = {};
+    struct CachedBind { GLuint tex; DrawTextures stages; };
+    std::unordered_map<uint64_t, CachedBind> bind_cache_;
+    uint64_t bind_cache_frame_ = ~0ull;
+    struct Np3Entry { uint64_t sig; std::vector<float> data; };
+    std::unordered_map<uint64_t, Np3Entry> np3_cache_;
     double t_draw_ms_ = 0, t_present_ms_ = 0, t_swap_ms_ = 0, t_ui_ms_ = 0;
     double t_bindtex_ms_ = 0, t_uniforms_ms_ = 0, t_assemble_ms_ = 0;
     // M5 full-23 fine Draw profile: full-22 draw 619ms/frame with assemble+bindtex+
@@ -1425,6 +1463,7 @@ void Gles2Backend::BindTargetFbo(Target* color, Target* depth) {
 
 void Gles2Backend::Blit(GLuint src_tex, uint32_t src_w, uint32_t src_h, int32_t dx, int32_t dy, int32_t dw,
                         int32_t dh, bool gamma, bool keep_alpha, bool flip_y) {
+    fixed_state_valid_ = false; vp_valid_ = false;  // full-36 cache invalidation
     (void)src_w;
     (void)src_h;
     glDisable(GL_DEPTH_TEST);
@@ -1843,7 +1882,29 @@ GLuint Gles2Backend::BindTexture(const State& s, int stage, DrawTextures& stages
 }
 
 bool Gles2Backend::BindStageTextures(const State& s, DrawTextures& stages) {
-    for (int i = 0; i < 4; i++) stages.tex[i] = BindTexture(s, i, stages);
+    // full-36: the same texture header binds hundreds of times per frame and
+    // BindTexture re-Describes/re-hashes it every time (bindtex 23-90ms/frame
+    // in gameplay). Cache guest-texture binds for the frame; render targets
+    // are never cached (feedback depends on the current rt/ds).
+    if (bind_cache_frame_ != presents_) { bind_cache_.clear(); bind_cache_frame_ = presents_; }
+    for (int i = 0; i < 4; i++) {
+        uint64_t key = (uint64_t(s.textures[size_t(i)]) << 32) |
+                       (uint64_t(s.palettes[size_t(i)]) << 2) | uint64_t(i);
+        auto it = s.textures[size_t(i)] ? bind_cache_.find(key) : bind_cache_.end();
+        if (it != bind_cache_.end()) {
+            stages.tex[i] = it->second.tex;
+            stages.info[i] = it->second.stages.info[i];
+            stages.rt[i] = false;
+            stages.gw[i] = 0;
+            stages.k[i] = it->second.stages.k[i];
+            stages.levels[i] = it->second.stages.levels[i];
+            stages.target[i] = it->second.stages.target[i];
+            continue;
+        }
+        stages.tex[i] = BindTexture(s, i, stages);
+        if (stages.tex[i] && !stages.rt[i] && s.textures[size_t(i)])
+            bind_cache_[key] = CachedBind{stages.tex[i], stages};
+    }
     for (int i = 0; i < 4; i++) {
         if (stages.tex[i]) continue;
         uint8_t kind = stages.info[i].kind;
@@ -1893,6 +1954,7 @@ void Gles2Backend::ApplySampler(const State& s, int i, const DrawTextures& stage
     auto sit = sampler_cache_.find(skey);
     if (sit == sampler_cache_.end() || sit->second != sval) {
         sampler_cache_[skey] = sval;
+        glActiveTexture(GL_TEXTURE0 + i);  // full-36: bind cache may not have activated it
         glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GLint(min_filter));
         glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GLint(mag_filter));
         glTexParameteri(target, GL_TEXTURE_WRAP_S, GLint(wrap_s));
@@ -2210,7 +2272,6 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     if (ds) ds->drawn = true;
     Target& bt = rt ? *rt : *ds;
     float W = float(bt.w), H = float(bt.h);
-    glViewport(0, 0, GLsizei(W), GLsizei(H));
     float sc = W / std::max(size.w, 1u);
     int32_t x0 = int32_t(s.viewport.x * sc), y0 = int32_t(s.viewport.y * sc);
     int32_t x1 = int32_t((s.viewport.x + s.viewport.w) * sc), y1 = int32_t((s.viewport.y + s.viewport.h) * sc);
@@ -2221,12 +2282,38 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         y1 = std::min(y1, int32_t(s.scissors[3] * sc));
     }
     // guest Y runs down, GL scissor Y runs up
-    glEnable(GL_SCISSOR_TEST);
-    glScissor(std::clamp(x0, 0, int32_t(W)), std::clamp(int32_t(H) - y1, 0, int32_t(H)),
-              std::max(0, std::min(x1, int32_t(W)) - std::max(x0, 0)),
-              std::max(0, std::min(y1, int32_t(H)) - std::max(y0, 0)));
-
-    ApplyFixedState(s, a);
+    int32_t vp[8] = {int32_t(W), int32_t(H), std::clamp(x0, 0, int32_t(W)),
+                     std::clamp(int32_t(H) - y1, 0, int32_t(H)),
+                     std::max(0, std::min(x1, int32_t(W)) - std::max(x0, 0)),
+                     std::max(0, std::min(y1, int32_t(H)) - std::max(y0, 0)), 0, 0};
+    if (!vp_valid_ || std::memcmp(vp_cache_, vp, sizeof(vp))) {
+        std::memcpy(vp_cache_, vp, sizeof(vp));
+        vp_valid_ = true;
+        glViewport(0, 0, GLsizei(W), GLsizei(H));
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(vp[2], vp[3], vp[4], vp[5]);
+    }
+    // full-36: skip ApplyFixedState when every word it reads is unchanged
+    {
+        uint32_t words[] = {SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend),
+                            SimpleState(s, kMDestBlend), SimpleState(s, kMBlendOp),
+                            SimpleState(s, kMBlendColor), SimpleState(s, kMColorWriteEnable),
+                            s.rs[kRsZEnable], SimpleState(s, kMZFunc),
+                            SimpleState(s, kMZWriteEnable), SimpleState(s, kMSolidOffsetEnable),
+                            SimpleState(s, kMSlopeScale), SimpleState(s, kMDepthOffset),
+                            s.rs[kRsStencilEnable], SimpleState(s, kMStencilFunc),
+                            SimpleState(s, kMStencilRef), SimpleState(s, kMStencilMask),
+                            SimpleState(s, kMStencilWriteMask), s.rs[kRsStencilFail],
+                            SimpleState(s, kMStencilZFail), SimpleState(s, kMStencilPass),
+                            s.rs[kRsCullMode], uint32_t(a.topology),
+                            draw_ds_ ? 1u : 0u, (draw_ds_ && draw_ds_->stencil) ? 1u : 0u};
+        uint64_t key = Hash(words, sizeof(words)) ^ uint64_t(Bits(s.zscale)) * 0x9E3779B97F4A7C15ull;
+        if (!fixed_state_valid_ || key != fixed_state_key_) {
+            fixed_state_key_ = key;
+            fixed_state_valid_ = true;
+            ApplyFixedState(s, a);
+        }
+    }
     if (cur_prog_ != prog->prog) { glUseProgram(prog->prog); cur_prog_ = prog->prog; }
     t_fbo_state_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fbo_t0).count();
     { ScopedMs t(&t_uniforms_ms_); UploadUniforms(*prog, s, c); }
@@ -2257,6 +2344,10 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
              c.texsize[0][0], c.texsize[0][1], c.texsize[0][2], c.texsize[0][3],
              c.tm[0][0], c.tm[0][1], c.tm[0][2], c.tm[0][3],
              c.tm[0][4], c.tm[0][5], c.tm[0][6], c.tm[0][7]);
+        LOGI("gles2: sample light amb %.3f,%.3f,%.3f,%.3f fog %.1f,%.1f,%.4f,%.0f fogcolor %.3f,%.3f,%.3f misc %.0f,%.0f,%.0f,%.0f matdiff %.3f,%.3f,%.3f,%.3f gamma %d",
+             c.amb[0], c.amb[1], c.amb[2], c.amb[3], c.fog[0], c.fog[1], c.fog[2], c.fog[3],
+             c.fog_color[0], c.fog_color[1], c.fog_color[2], c.misc[0], c.misc[1], c.misc[2],
+             c.misc[3], c.mat[0][0], c.mat[0][1], c.mat[0][2], c.mat[0][3], int(gamma_));
         LOGI("gles2: sample vc0 %.4f,%.4f,%.4f,%.4f vc191 %.4f,%.4f,%.4f,%.4f vc190 %.4f,%.4f,%.4f,%.4f",
              s.vsc[0][0], s.vsc[0][1], s.vsc[0][2], s.vsc[0][3],
              s.vsc[191][0], s.vsc[191][1], s.vsc[191][2], s.vsc[191][3],
@@ -2279,12 +2370,18 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     }
     auto texbind_t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 4; i++) {
-        glActiveTexture(GL_TEXTURE0 + i);
-        glBindTexture(stages.target[i], stages.tex[i]);
+        if (bound_tex_[i] != stages.tex[i] || bound_tex_target_[i] != stages.target[i]) {
+            glActiveTexture(GL_TEXTURE0 + i);
+            glBindTexture(stages.target[i], stages.tex[i]);
+            bound_tex_[i] = stages.tex[i];
+            bound_tex_target_[i] = stages.target[i];
+        }
         ApplySampler(s, i, stages);
-        if (prog->loc_tex[i] >= 0) glUniform1i(prog->loc_tex[i], i);
+        if (prog->loc_tex[i] >= 0 && prog->tex_unit_set_[i] != i) {
+            glUniform1i(prog->loc_tex[i], i);
+            prog->tex_unit_set_[i] = i;
+        }
     }
-    glActiveTexture(GL_TEXTURE0);
     if (presents_ == sample_frame_) {
         // full-31: read back what the GPU actually has: DC[23] (texsize0, the
         // FS adds .zw to the UV) and tex0's wrap mode (force-clamp vs a stale
@@ -2348,7 +2445,23 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         if (!np3_verts[r]) continue;
         const VertexElement& e = a.elements[size_t(r)];
         const VertexBuffer& b = a.buffers[e.buffer];
-        float* dst = reinterpret_cast<float*>(arena.data() + varena_at_);
+        // full-36: static geometry re-unpacks the same packed normals every
+        // frame; cache by source identity + sampled signature
+        uint64_t nkey = Hash(&b.src, sizeof(b.src)) ^ (uint64_t(b.bytes) << 1) ^
+                        (uint64_t(b.stride) << 17) ^ (uint64_t(e.offset) << 33);
+        uint64_t nsig = Hash(b.src, std::min<uint32_t>(b.bytes, 256));
+        if (b.bytes > 512) nsig = Hash(b.src + b.bytes / 2, 256, nsig);
+        auto nit = np3_cache_.find(nkey);
+        if (nit != np3_cache_.end() && nit->second.sig == nsig &&
+            nit->second.data.size() == size_t(np3_verts[r]) * 3) {
+            np3_ptr[r] = nit->second.data.data();
+            continue;
+        }
+        if (np3_cache_.size() > 512) np3_cache_.clear();
+        Np3Entry& entry = np3_cache_[nkey];
+        entry.sig = nsig;
+        entry.data.resize(size_t(np3_verts[r]) * 3);
+        float* dst = entry.data.data();
         np3_ptr[r] = dst;
         for (uint32_t v = 0; v < np3_verts[r]; v++) {
             uint32_t u;
@@ -2361,7 +2474,6 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             dst[v * 3 + 1] = std::max(sext(u >> 11, 11) / 1023.0f, -1.0f);
             dst[v * 3 + 2] = std::max(sext(u >> 22, 10) / 511.0f, -1.0f);
         }
-        varena_at_ += (np3_verts[r] * 12 + 15) & ~15u;
     }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     auto attrib_t0 = std::chrono::steady_clock::now();
@@ -2408,6 +2520,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
 void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color,
                          float z, uint32_t stencil) {
+    fixed_state_valid_ = false; vp_valid_ = false;  // full-36 cache invalidation
     if (!MakeCurrent()) return;
     if (++clears_ == 1) LOGI("gles2: first Clear flags %u colour %08X", flags, color);
     MaybeDiag();
@@ -2458,6 +2571,7 @@ void Gles2Backend::Clear(const State& s, uint32_t count, const uint8_t* rects, u
 
 void Gles2Backend::Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects,
                         uint32_t dst_points) {
+    fixed_state_valid_ = false; vp_valid_ = false;  // full-36 cache invalidation
     if (!MakeCurrent()) return;
     if (++copies_ == 1) LOGI("gles2: first Copy");
     MaybeDiag();
@@ -2660,6 +2774,7 @@ void Gles2Backend::ApplySettings() {
 }
 
 void Gles2Backend::Present(const Surface& front) {
+    fixed_state_valid_ = false; vp_valid_ = false; bound_tex_[0]=bound_tex_[1]=bound_tex_[2]=bound_tex_[3]=0;
     ScopedMs present_timer(&t_present_ms_);
     present_calls_++;
     if (!MakeCurrent()) return;
