@@ -1205,6 +1205,43 @@ private:
     uint64_t bind_cache_frame_ = ~0ull;
     struct Np3Entry { uint64_t sig; std::vector<float> data; };
     std::unordered_map<uint64_t, Np3Entry> np3_cache_;
+    // full-43: static VBO/IBO cache. Client arrays make the Mali driver copy
+    // ~3.4MB of vertices + 0.37MB of indices per frame at draw time. A buffer
+    // whose sampled signature is unchanged on a second sighting is uploaded
+    // once as GL_STATIC_DRAW and rebound after that; dynamic buffers whose
+    // signature keeps changing never enter the cache.
+    struct BufEntry { GLuint buf = 0; uint64_t sig = 0; uint32_t bytes = 0; int seen = 0; };
+    std::unordered_map<uint64_t, BufEntry> buf_cache_;
+    size_t buf_cache_bytes_ = 0;
+    uint64_t buf_hits_ = 0, buf_uploads_ = 0;
+    double t_fbo_bind_ms_ = 0, t_fixed_ms_ = 0;
+    GLuint CachedGlBuffer(GLenum target, const void* ptr, uint32_t bytes) {
+        if (!ptr || bytes < 2048) return 0;
+        const uint8_t* b = static_cast<const uint8_t*>(ptr);
+        uint64_t sig = Hash(b, 256);
+        sig = Hash(b + bytes / 2 - 128, 256, sig);
+        sig = Hash(b + bytes - 256, 256, sig);
+        uint64_t key = Hash(&ptr, sizeof(ptr)) ^ (uint64_t(bytes) << 1) ^
+                       (target == GL_ELEMENT_ARRAY_BUFFER ? 0x9E3779B97F4A7C15ull : 0);
+        auto it = buf_cache_.find(key);
+        if (it == buf_cache_.end()) {
+            if (buf_cache_.size() > 2048) return 0;
+            BufEntry e; e.sig = sig; e.bytes = bytes; e.seen = 1;
+            buf_cache_[key] = e;
+            return 0;
+        }
+        BufEntry& e = it->second;
+        if (e.sig != sig) { e.sig = sig; e.seen = 1; return 0; }
+        if (e.buf) { buf_hits_++; return e.buf; }
+        if (++e.seen < 2) return 0;
+        if (buf_cache_bytes_ + bytes > (48u << 20)) return 0;
+        glGenBuffers(1, &e.buf);
+        glBindBuffer(target, e.buf);
+        glBufferData(target, GLsizeiptr(bytes), ptr, GL_STATIC_DRAW);
+        buf_cache_bytes_ += bytes;
+        buf_uploads_++;
+        return e.buf;
+    }
     double t_draw_ms_ = 0, t_present_ms_ = 0, t_swap_ms_ = 0, t_ui_ms_ = 0;
     double t_bindtex_ms_ = 0, t_uniforms_ms_ = 0, t_assemble_ms_ = 0;
     // M5 full-23 fine Draw profile: full-22 draw 619ms/frame with assemble+bindtex+
@@ -2361,6 +2398,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     auto fbo_t0 = std::chrono::steady_clock::now();
     BindTargetFbo(rt, ds);
+    t_fbo_bind_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fbo_t0).count();
     if (rt) { rt->drawn = true; rt->n_draws++; }
     if (ds) ds->drawn = true;
     Target& bt = rt ? *rt : *ds;
@@ -2408,6 +2446,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         }
     }
     if (cur_prog_ != prog->prog) { glUseProgram(prog->prog); cur_prog_ = prog->prog; }
+    t_fixed_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fbo_t0).count();
     t_fbo_state_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fbo_t0).count();
     { ScopedMs t(&t_uniforms_ms_); UploadUniforms(*prog, s, c); }
     if (prog->loc_u_surf >= 0) glUniform2f(prog->loc_u_surf, float(size.w), float(size.h));
@@ -2496,8 +2535,12 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // ~617ms/frame on the Mali-400 driver (vorphan 0, vcopy 0.04) for 22KB.
     // Stage guest->CPU arena (append, rotates per Present so in-flight draws
     // keep valid pointers), unbind VBO/IBO, point attribs at CPU memory.
+    GLuint buf_vbo[16] = {};
+    for (uint32_t i = 0; i < a.buffer_count && i < 16; i++)
+        buf_vbo[i] = CachedGlBuffer(GL_ARRAY_BUFFER, a.buffers[i].src, a.buffers[i].bytes);
     uint32_t need = 0;
-    for (uint32_t i = 0; i < a.buffer_count; i++) need += (a.buffers[i].bytes + 15) & ~15u;
+    for (uint32_t i = 0; i < a.buffer_count; i++)
+        if (!buf_vbo[i]) need += (a.buffers[i].bytes + 15) & ~15u;
     // packed normals (R32_UINT) unpack to vec3 on the CPU: ES 1.00 has no int
     // attributes (full-33: the 6 UnpackNp3 programs still fell back with them)
     uint32_t np3_verts[16] = {};
@@ -2527,6 +2570,7 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         for (uint32_t i = 0; i < a.buffer_count; i++) {
             const VertexBuffer& b = a.buffers[i];
             voff[i] = at;
+            if (buf_vbo[i]) continue;
             if (b.src && b.bytes) std::memcpy(arena.data() + at, b.src, b.bytes);
             at += (b.bytes + 15) & ~15u;
         }
@@ -2568,9 +2612,12 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             dst[v * 3 + 2] = std::max(sext(u >> 22, 10) / 511.0f, -1.0f);
         }
     }
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    GLuint np3_vbo[16] = {};
+    for (int r = 0; r < 16; r++)
+        if (np3_ptr[r]) np3_vbo[r] = CachedGlBuffer(GL_ARRAY_BUFFER, np3_ptr[r], np3_verts[r] * 12);
     auto attrib_t0 = std::chrono::steady_clock::now();
     uint32_t want_mask = 0;
+    GLuint bound_array = ~0u;
     for (int r = 0; r < 16; r++) {
         if (prog->attr[r] < 0) continue;
         if (!((a.regs >> r) & 1)) continue;
@@ -2580,8 +2627,15 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         AttribShape shape = VertexShape(e.format);
         if (!(attrib_mask_ & (1u << prog->attr[r]))) glEnableVertexAttribArray(GLuint(prog->attr[r]));
         if (np3_ptr[r]) {
-            glVertexAttribPointer(GLuint(prog->attr[r]), 3, GL_FLOAT, GL_FALSE, 12, np3_ptr[r]);
+            if (bound_array != np3_vbo[r]) { glBindBuffer(GL_ARRAY_BUFFER, np3_vbo[r]); bound_array = np3_vbo[r]; }
+            glVertexAttribPointer(GLuint(prog->attr[r]), 3, GL_FLOAT, GL_FALSE, 12,
+                                  np3_vbo[r] ? nullptr : static_cast<const void*>(np3_ptr[r]));
+        } else if (buf_vbo[e.buffer]) {
+            if (bound_array != buf_vbo[e.buffer]) { glBindBuffer(GL_ARRAY_BUFFER, buf_vbo[e.buffer]); bound_array = buf_vbo[e.buffer]; }
+            glVertexAttribPointer(GLuint(prog->attr[r]), shape.size, shape.type, shape.normalized,
+                                  GLsizei(b.stride), reinterpret_cast<const void*>(uintptr_t(e.offset)));
         } else {
+            if (bound_array != 0) { glBindBuffer(GL_ARRAY_BUFFER, 0); bound_array = 0; }
             glVertexAttribPointer(GLuint(prog->attr[r]), shape.size, shape.type, shape.normalized,
                                   GLsizei(b.stride), arena.data() + voff[e.buffer] + e.offset);
         }
@@ -2593,9 +2647,11 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     client_draws_++;
     if (a.index_count) {
         ibytes_ += a.index_count * (a.index16 ? 2 : 4);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
         const uint8_t* idx = static_cast<const uint8_t*>(a.index_src) +
                              size_t(a.base_vertex) * (a.index16 ? 2 : 4);
+        GLuint ibo = CachedGlBuffer(GL_ELEMENT_ARRAY_BUFFER, idx,
+                                    a.index_count * (a.index16 ? 2 : 4));
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
         if (batchable) {
             auto& dec = dec_[dec_ring_];
             batch_at_ = dec.size();
@@ -2609,7 +2665,8 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
             batch_draws_ = 1;
         } else {
             glDrawElements(GlTopology(a), GLsizei(a.index_count),
-                           a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, idx);
+                           a.index16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+                           ibo ? nullptr : static_cast<const void*>(idx));
         }
     } else {
         glDrawArrays(GlTopology(a), 0, GLsizei(a.draw_count));
@@ -3020,9 +3077,12 @@ void Gles2Backend::MaybeDiag() {
         std::vector<std::pair<uint64_t, Census>> rows(census_.begin(), census_.end());
         std::sort(rows.begin(), rows.end(),
                   [](auto& a, auto& b) { return a.second.idx > b.second.idx; });
-        LOGI("gles2: census front %08X batched %llu lightmax amb %.3f,%.3f,%.3f mat %.3f,%.3f,%.3f",
-             front_data_, (unsigned long long)batched_, light_max_[0], light_max_[1],
-             light_max_[2], light_max_[4], light_max_[5], light_max_[6]);
+        LOGI("gles2: census front %08X batched %llu bufhits %.0f/f bufup %llu cacheMB %.1f "
+             "fbobind %.2f fixed %.2f lightmax amb %.3f,%.3f,%.3f mat %.3f,%.3f,%.3f",
+             front_data_, (unsigned long long)batched_, buf_hits_ / frames,
+             (unsigned long long)buf_uploads_, buf_cache_bytes_ / 1048576.0,
+             t_fbo_bind_ms_ / frames, t_fixed_ms_ / frames,
+             light_max_[0], light_max_[1], light_max_[2], light_max_[4], light_max_[5], light_max_[6]);
         for (size_t i = 0; i < rows.size() && i < 14; i++)
             LOGI("gles2: census rt %08X gw~%llu prog %llu flags %llX draws %.1f/f idx %.0f/f",
                  uint32_t(rows[i].first), (unsigned long long)(((rows[i].first >> 50) & 0x3FFF) * 80),
@@ -3036,6 +3096,7 @@ void Gles2Backend::MaybeDiag() {
     t_bindtex_ms_ = t_uniforms_ms_ = t_assemble_ms_ = 0;
     t_setup_ms_ = t_fbo_state_ms_ = t_texbind_ms_ = t_vupload_ms_ = t_gldraw_ms_ = 0;
     t_vorphan_ms_ = t_vcopy_ms_ = t_vsub_ms_ = t_vattrib_ms_ = 0;
+    buf_hits_ = 0; buf_uploads_ = 0; t_fbo_bind_ms_ = t_fixed_ms_ = 0;
     vbytes_ = ibytes_ = 0;
     fbo_binds_ = depth_attaches_ = ring_orphans_ = 0;
     tex_uploads_ = tex_upload_bytes_ = target_uploads_ = 0;
