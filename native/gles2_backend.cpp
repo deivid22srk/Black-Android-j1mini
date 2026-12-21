@@ -237,6 +237,10 @@ GLuint CompileGl(GLenum type, const char* src) {
         char log[2048] = {};
         glGetShaderInfoLog(sh, sizeof(log), nullptr, log);
         LOGE("gles2: shader compile failed: %s", log);
+        if (FILE* f = std::fopen("/sdcard/black-shader-errors.txt", "a")) {
+            std::fprintf(f, "compile %s: %s\n", type == GL_VERTEX_SHADER ? "vs" : "fs", log);
+            std::fclose(f);
+        }
         glDeleteShader(sh);
         return 0;
     }
@@ -265,6 +269,10 @@ bool LinkGl(GlProgram& p, const std::string& vs_src, const std::string& fs_src) 
         char log[2048] = {};
         glGetProgramInfoLog(p.prog, sizeof(log), nullptr, log);
         LOGE("gles2: program link failed: %s", log);
+        if (FILE* f = std::fopen("/sdcard/black-shader-errors.txt", "a")) {
+            std::fprintf(f, "link: %s\n", log);
+            std::fclose(f);
+        }
         glDeleteProgram(p.prog);
         p.prog = 0;
         return false;
@@ -419,11 +427,8 @@ bool HlslToSpirv(const std::string& hlsl, bool vertex, std::vector<uint32_t>& sp
 // died on '<<' in UnpackNp3, the packed-normal unpack, 1 on clamp(a0 + 60, 0, 191),
 // the ARL constant-register index; two of the shift programs also contain the int
 // clamp behind it). Rewrite the generated GLSL into ES 1.00 equivalents:
-//  - UnpackNp3's (u<<21)>>21 / (u<<10)>>21 / u>>22 are 11/11/10-bit sign-extended
-//    field extracts; int mul/div alone would truncate toward zero instead of
-//    flooring, so extract with trunc-remainder + bias correction (exact for every
-//    int32, verified against the shift form on 200k samples; float(u) would lose
-//    the low bits above 2^24, so this stays in int arithmetic).
+//  - UnpackNp3 (11/11/10-bit packed normal) becomes a CPU-unpacked vec3 attribute
+//    (see below; full-33 proved the int form still falls back on Mali).
 //  - clamp(int_expr, lo, hi) with integer literals becomes a ternary (the expr is
 //    side-effect-free in the generated code: a0 + const). Float/vec clamp keeps
 //    its '.' literals and never matches.
@@ -434,21 +439,31 @@ bool HlslToSpirv(const std::string& hlsl, bool vertex, std::vector<uint32_t>& sp
 //    vertex stage's default int precision is highp.
 std::string FixGlslEs100(std::string glsl, bool vertex) {
     int fixed = 0;
-    const std::string np3 =
-        "    ivec3 v = ivec3(int(u << int(21)) >> 21, int(u << int(10)) >> 21, int(u) >> 22);";
-    if (size_t at = glsl.find(np3); at != std::string::npos) {
-        glsl.replace(at, np3.size(),
-                     "    int _np_m = u - (u / 2048) * 2048;\n"
-                     "    int _np_x = (_np_m < 0 ? _np_m + 2048 : _np_m);\n"
-                     "    _np_x = _np_x >= 1024 ? _np_x - 2048 : _np_x;\n"
-                     "    int _np_t = u / 2048;\n"
-                     "    if (u < 0 && _np_m != 0) _np_t -= 1;\n"
-                     "    int _np_m2 = _np_t - (_np_t / 2048) * 2048;\n"
-                     "    int _np_y = (_np_m2 < 0 ? _np_m2 + 2048 : _np_m2);\n"
-                     "    _np_y = _np_y >= 1024 ? _np_y - 2048 : _np_y;\n"
-                     "    int _np_z = u / 4194304;\n"
-                     "    if (u < 0 && u - _np_z * 4194304 != 0) _np_z -= 1;\n"
-                     "    ivec3 v = ivec3(_np_x, _np_y, _np_z);");
+    // full-33: the int-arithmetic UnpackNp3 still fell back (6 of 7; the clamp-only
+    // program translated). ES 1.00 attributes are float/vec/mat only, so
+    // 'attribute int v2' (and/or ivec3/vec3(ivec3)) is what Mali rejects. The packed
+    // normal (DXGI R32_UINT) is unpacked on the CPU in Draw instead and fed as a
+    // vec3 attribute; the shader just widens it to vec4.
+    if (glsl.find("UnpackNp3") != std::string::npos) {
+        auto sub = [&glsl](const char* from, const char* to) {
+            size_t at = glsl.find(from);
+            if (at != std::string::npos) glsl.replace(at, std::strlen(from), to);
+            return at != std::string::npos;
+        };
+        sub("attribute lowp int v2;", "attribute vec3 v2;");
+        sub("attribute int v2;", "attribute vec3 v2;");
+        sub("    lowp int v2;\n", "    vec3 v2;\n");
+        sub("    int v2;\n", "    vec3 v2;\n");
+        size_t fn = glsl.find("vec4 UnpackNp3(");
+        if (fn != std::string::npos) {
+            size_t open = glsl.find('{', fn);
+            size_t end = open == std::string::npos ? open : CloseBrace(glsl, open);
+            if (end != std::string::npos) glsl.erase(fn, end - fn);
+        }
+        sub("    lowp int param = ri.v2;\n    i.v2 = UnpackNp3(param);",
+            "    i.v2 = vec4(ri.v2, 1.0);");
+        sub("    int param = ri.v2;\n    i.v2 = UnpackNp3(param);",
+            "    i.v2 = vec4(ri.v2, 1.0);");
         fixed++;
     }
     for (size_t at; (at = glsl.find("lowp int")) != std::string::npos;) {
@@ -2249,6 +2264,18 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     // keep valid pointers), unbind VBO/IBO, point attribs at CPU memory.
     uint32_t need = 0;
     for (uint32_t i = 0; i < a.buffer_count; i++) need += (a.buffers[i].bytes + 15) & ~15u;
+    // packed normals (R32_UINT) unpack to vec3 on the CPU: ES 1.00 has no int
+    // attributes (full-33: the 6 UnpackNp3 programs still fell back with them)
+    uint32_t np3_verts[16] = {};
+    for (int r = 0; r < 16; r++) {
+        if (prog->attr[r] < 0 || !((a.regs >> r) & 1)) continue;
+        const VertexElement& e = a.elements[size_t(r)];
+        if (e.format != DXGI_FORMAT_R32_UINT) continue;
+        const VertexBuffer& b = a.buffers[e.buffer];
+        if (!b.src || !b.stride) continue;
+        np3_verts[r] = b.bytes / b.stride;
+        need += (np3_verts[r] * 12 + 15) & ~15u;
+    }
     if (need > kUploadSize) {
         static bool logged = false;
         if (!logged) { logged = true; LOGW("gles2: draw needs %u vertex bytes, arena is %u; skipped", need, kUploadSize); }
@@ -2272,6 +2299,26 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         varena_at_ = at;
         t_vcopy_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copy_t0).count();
     }
+    const float* np3_ptr[16] = {};
+    for (int r = 0; r < 16; r++) {
+        if (!np3_verts[r]) continue;
+        const VertexElement& e = a.elements[size_t(r)];
+        const VertexBuffer& b = a.buffers[e.buffer];
+        float* dst = reinterpret_cast<float*>(arena.data() + varena_at_);
+        np3_ptr[r] = dst;
+        for (uint32_t v = 0; v < np3_verts[r]; v++) {
+            uint32_t u;
+            std::memcpy(&u, b.src + size_t(v) * b.stride + e.offset, 4);
+            auto sext = [](uint32_t x, int bits) {
+                int32_t y = int32_t(x << (32 - bits));
+                return y >> (32 - bits);
+            };
+            dst[v * 3 + 0] = std::max(sext(u, 11) / 1023.0f, -1.0f);
+            dst[v * 3 + 1] = std::max(sext(u >> 11, 11) / 1023.0f, -1.0f);
+            dst[v * 3 + 2] = std::max(sext(u >> 22, 10) / 511.0f, -1.0f);
+        }
+        varena_at_ += (np3_verts[r] * 12 + 15) & ~15u;
+    }
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     auto attrib_t0 = std::chrono::steady_clock::now();
     uint32_t want_mask = 0;
@@ -2283,8 +2330,12 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         const VertexBuffer& b = a.buffers[e.buffer];
         AttribShape shape = VertexShape(e.format);
         if (!(attrib_mask_ & (1u << prog->attr[r]))) glEnableVertexAttribArray(GLuint(prog->attr[r]));
-        glVertexAttribPointer(GLuint(prog->attr[r]), shape.size, shape.type, shape.normalized,
-                              GLsizei(b.stride), arena.data() + voff[e.buffer] + e.offset);
+        if (np3_ptr[r]) {
+            glVertexAttribPointer(GLuint(prog->attr[r]), 3, GL_FLOAT, GL_FALSE, 12, np3_ptr[r]);
+        } else {
+            glVertexAttribPointer(GLuint(prog->attr[r]), shape.size, shape.type, shape.normalized,
+                                  GLsizei(b.stride), arena.data() + voff[e.buffer] + e.offset);
+        }
     }
     t_vattrib_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - attrib_t0).count();
     t_vupload_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - vup_t0).count();
