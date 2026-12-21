@@ -470,6 +470,50 @@ std::string FixGlslEs100(std::string glsl, bool vertex) {
         glsl.replace(at, 8, "int");
         fixed++;
     }
+    // full-34: fallback 3, all "VS too long" on Mali-400 GP (512 instruction
+    // words; 599/1409/1651). Shrink the generated VS: the NV2A helpers carry
+    // 0*inf guards (mac_mul) and inf guards (ilu_rsq/magclamp) that cost words
+    // at every call site; plain arithmetic is the honest ES 1.00 trade.
+    if (vertex) {
+        auto replace_body = [&glsl, &fixed](const char* sig, const char* body) {
+            size_t fn = glsl.find(sig);
+            if (fn == std::string::npos) return;
+            size_t open = glsl.find('{', fn);
+            size_t end = open == std::string::npos ? open : CloseBrace(glsl, open);
+            if (end == std::string::npos) return;
+            glsl.replace(fn, end - fn, std::string(sig) + " { " + body + " }");
+            fixed++;
+        };
+        replace_body("vec4 mac_mul(vec4 a, vec4 b)", "return a * b;");
+        replace_body("vec4 ilu_rsq(float v)", "return vec4(inversesqrt(abs(v)));");
+        replace_body("float magclamp(float v)",
+                     "return clamp(v, -1.8446744073709552e19, 1.8446744073709552e19);");
+        // hoist the bone-matrix base index: VC[clamp(a0+60..62)] ternary repeated
+        // per row (12x in the skinned VPs) becomes one clamped base + offsets.
+        // Base clamps to 189 so +1/+2 stay inside VC[192]; only invalid bone
+        // indices (a0 > 129) see different garbage rows than per-row clamping.
+        static const std::regex vc_dyn(
+            R"(VC\[\(\(a0 \+ (60|61|62)\) < 0 \? 0 : \(\(a0 \+ \1\) > 191 \? 191 : \(a0 \+ \1\)\)\) \* 1 \+ 0\])");
+        if (std::regex_search(glsl, vc_dyn)) {
+            std::string out;
+            size_t from = 0;
+            for (std::smatch m; std::regex_search(glsl.cbegin() + long(from), glsl.cend(), m, vc_dyn);) {
+                out += glsl.substr(from, size_t(m.position(0)));
+                int off = std::atoi(m[1].str().c_str()) - 60;
+                out += off ? "VC[_vcb + " + std::to_string(off) + "]" : "VC[_vcb]";
+                from += size_t(m.position(0)) + size_t(m.length(0));
+                fixed++;
+            }
+            glsl = out + glsl.substr(from);
+            static const std::regex arl(R"((a0 = mac_arl\([^)]*\);))");
+            glsl = std::regex_replace(
+                glsl, arl,
+                "$1\n    _vcb = ((a0 + 60) < 0 ? 0 : ((a0 + 60) > 189 ? 189 : (a0 + 60)));");
+            size_t decl = glsl.find("int a0 = 0;");
+            if (decl != std::string::npos)
+                glsl.insert(decl + 11, "\n    int _vcb = 0;");
+        }
+    }
     static const std::regex int_clamp(R"(clamp\(([^,]+), (-?[0-9]+), (-?[0-9]+)\))");
     std::string out;
     size_t from = 0;
