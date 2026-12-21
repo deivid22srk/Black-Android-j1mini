@@ -414,6 +414,75 @@ bool HlslToSpirv(const std::string& hlsl, bool vertex, std::vector<uint32_t>& sp
     return !spirv.empty();
 }
 
+// GLSL ES 1.00 has no shift operators and no int clamp/min/max overloads, but
+// SPIRV-Cross happily emits both from the SDK's HLSL (full-32 gameplay: 6 programs
+// died on '<<' in UnpackNp3, the packed-normal unpack, 1 on clamp(a0 + 60, 0, 191),
+// the ARL constant-register index; two of the shift programs also contain the int
+// clamp behind it). Rewrite the generated GLSL into ES 1.00 equivalents:
+//  - UnpackNp3's (u<<21)>>21 / (u<<10)>>21 / u>>22 are 11/11/10-bit sign-extended
+//    field extracts; int mul/div alone would truncate toward zero instead of
+//    flooring, so extract with trunc-remainder + bias correction (exact for every
+//    int32, verified against the shift form on 200k samples; float(u) would lose
+//    the low bits above 2^24, so this stays in int arithmetic).
+//  - clamp(int_expr, lo, hi) with integer literals becomes a ternary (the expr is
+//    side-effect-free in the generated code: a0 + const). Float/vec clamp keeps
+//    its '.' literals and never matches.
+//  - any other constant shift left over becomes * or / by the power of two
+//    (truncating division; a compile-able approximation beats the flat fallback).
+//  - 'lowp int' (attribute/struct/param of the packed normal) drops to plain int:
+//    lowp int only guarantees ~8 bits and would truncate the packed value; the
+//    vertex stage's default int precision is highp.
+std::string FixGlslEs100(std::string glsl, bool vertex) {
+    int fixed = 0;
+    const std::string np3 =
+        "    ivec3 v = ivec3(int(u << int(21)) >> 21, int(u << int(10)) >> 21, int(u) >> 22);";
+    if (size_t at = glsl.find(np3); at != std::string::npos) {
+        glsl.replace(at, np3.size(),
+                     "    int _np_m = u - (u / 2048) * 2048;\n"
+                     "    int _np_x = (_np_m < 0 ? _np_m + 2048 : _np_m);\n"
+                     "    _np_x = _np_x >= 1024 ? _np_x - 2048 : _np_x;\n"
+                     "    int _np_t = u / 2048;\n"
+                     "    if (u < 0 && _np_m != 0) _np_t -= 1;\n"
+                     "    int _np_m2 = _np_t - (_np_t / 2048) * 2048;\n"
+                     "    int _np_y = (_np_m2 < 0 ? _np_m2 + 2048 : _np_m2);\n"
+                     "    _np_y = _np_y >= 1024 ? _np_y - 2048 : _np_y;\n"
+                     "    int _np_z = u / 4194304;\n"
+                     "    if (u < 0 && u - _np_z * 4194304 != 0) _np_z -= 1;\n"
+                     "    ivec3 v = ivec3(_np_x, _np_y, _np_z);");
+        fixed++;
+    }
+    for (size_t at; (at = glsl.find("lowp int")) != std::string::npos;) {
+        glsl.replace(at, 8, "int");
+        fixed++;
+    }
+    static const std::regex int_clamp(R"(clamp\(([^,]+), (-?[0-9]+), (-?[0-9]+)\))");
+    std::string out;
+    size_t from = 0;
+    for (std::smatch m; std::regex_search(glsl.cbegin() + long(from), glsl.cend(), m, int_clamp);) {
+        out += glsl.substr(from, size_t(m.position(0)));
+        std::string e = m[1], lo = m[2], hi = m[3];
+        out += "((" + e + ") < " + lo + " ? " + lo + " : ((" + e + ") > " + hi + " ? " + hi +
+               " : (" + e + ")))";
+        from += size_t(m.position(0)) + size_t(m.length(0));
+        fixed++;
+    }
+    glsl = out + glsl.substr(from);
+    static const std::regex shift(R"(\s*(<<|>>)\s*(?:int\()?([0-9]+)\)?)");
+    out.clear();
+    from = 0;
+    for (std::smatch m; std::regex_search(glsl.cbegin() + long(from), glsl.cend(), m, shift);) {
+        int n = std::atoi(m[2].str().c_str());
+        if (n < 0 || n > 30) break;  // leave it: the compile error will say so
+        out += glsl.substr(from, size_t(m.position(0)));
+        out += (m[1] == "<<" ? " * " : " / ") + std::to_string(1 << n);
+        from += size_t(m.position(0)) + size_t(m.length(0));
+        fixed++;
+    }
+    glsl = out + glsl.substr(from);
+    if (fixed) LOGI("gles2: ES100 fixups %d in %s shader", fixed, vertex ? "vs" : "ps");
+    return glsl;
+}
+
 std::string SpirvToGlslEs(const std::vector<uint32_t>& spirv, bool vertex) {
     try {
         spirv_cross::CompilerGLSL compiler(spirv);
@@ -453,7 +522,7 @@ std::string SpirvToGlslEs(const std::vector<uint32_t>& spirv, bool vertex) {
             std::snprintf(name, sizeof(name), "var%u", loc);
             compiler.set_name(out.id, name);
         }
-        std::string glsl = compiler.compile();
+        std::string glsl = FixGlslEs100(compiler.compile(), vertex);
         // Mali-400 fragment highp is not guaranteed; mediump float types (samplers keep theirs)
         if (!vertex) {
             static const std::regex hp(R"(highp (vec|float|mat|int))");
