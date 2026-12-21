@@ -1205,6 +1205,13 @@ private:
     uint32_t varena_at_ = 0;
     int varena_ring_ = 0;
     uint64_t client_draws_ = 0;
+    // full-37 census: where draws/indices go (rt x prog x state), light maxima,
+    // front surface identity so the secondary 640x480 pass can be named
+    struct Census { uint64_t draws=0, idx=0; };
+    std::unordered_map<uint64_t, Census> census_;
+    uint32_t front_data_ = 0;
+    uint64_t skip_noop_ = 0;
+    float light_max_[8] = {};
     uint64_t vbytes_ = 0, ibytes_ = 0;
     uint64_t tex_uploads_ = 0, tex_upload_bytes_ = 0, target_uploads_ = 0;
     void BindFboRaw(GLuint fbo) {
@@ -2254,6 +2261,20 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     GlProgram* prog = EnsureProgram(s, a, sh, stages);
     if (!prog || !*prog) { skip_noprog_++; LOG_FIRST(8, "gles2: Draw no program fallback %u", fallback_prog_.prog); return; }
 
+    // full-37: a draw that writes no colour, no depth and no stencil is pure
+    // driver cost on the Mali-400; census everything else by rt/prog/state
+    if (!SimpleState(s, kMColorWriteEnable) && !SimpleState(s, kMZWriteEnable) &&
+        !s.rs[kRsStencilEnable]) { skip_noop_++; return; }
+    {
+        uint64_t ck = uint64_t(rt ? rt->data : 0) | (uint64_t(prog->prog & 0xFFF) << 32) |
+                      (uint64_t(SimpleState(s, kMBlendEnable) & 1) << 44) |
+                      (uint64_t(SimpleState(s, kMDestBlend) & 7) << 45) |
+                      (uint64_t(SimpleState(s, kMColorWriteEnable) ? 1 : 0) << 48) |
+                      (uint64_t(SimpleState(s, kMZWriteEnable) ? 1 : 0) << 49) |
+                      (uint64_t((rt ? rt->gw : 0) / 80) << 50);
+        Census& ce = census_[ck];
+        ce.draws++; ce.idx += a.index_count ? a.index_count : a.draw_count;
+    }
     GuestExtent size;
     SurfaceSize(rt ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
@@ -2263,6 +2284,10 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     FillTextureConstants(s, stages, c);
     FillTransformConstants(s, size, c);
     FillLightConstants(s, sh.fk, c);
+    for (int i = 0; i < 4; i++) {
+        light_max_[i] = std::max(light_max_[i], c.amb[i]);
+        light_max_[4 + i] = std::max(light_max_[4 + i], c.mat[0][i]);
+    }
     t_setup_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - setup_t0).count()
                    - 0;  // includes bindtex; diag prints setup-bindtex as the rest
 
@@ -2779,6 +2804,7 @@ void Gles2Backend::Present(const Surface& front) {
     present_calls_++;
     if (!MakeCurrent()) return;
     if (presents_ == 0) LOGI("gles2: first Present, foreground %d", int(host::Foreground()));
+    front_data_ = front.data;
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
@@ -2903,6 +2929,22 @@ void Gles2Backend::MaybeDiag() {
          t_vupload_ms_ / frames, t_gldraw_ms_ / frames, vbytes_ / frames, ibytes_ / frames,
          fbo_binds_ / frames, depth_attaches_ / frames, ring_orphans_ / frames,
          t_vorphan_ms_ / frames, t_vcopy_ms_ / frames, t_vsub_ms_ / frames, t_vattrib_ms_ / frames);
+    {
+        std::vector<std::pair<uint64_t, Census>> rows(census_.begin(), census_.end());
+        std::sort(rows.begin(), rows.end(),
+                  [](auto& a, auto& b) { return a.second.idx > b.second.idx; });
+        LOGI("gles2: census front %08X noop_skip %llu lightmax amb %.3f,%.3f,%.3f mat %.3f,%.3f,%.3f",
+             front_data_, (unsigned long long)skip_noop_, light_max_[0], light_max_[1],
+             light_max_[2], light_max_[4], light_max_[5], light_max_[6]);
+        for (size_t i = 0; i < rows.size() && i < 14; i++)
+            LOGI("gles2: census rt %08X gw~%llu prog %llu flags %llX draws %.1f/f idx %.0f/f",
+                 uint32_t(rows[i].first), (unsigned long long)(((rows[i].first >> 50) & 0x3FFF) * 80),
+                 (unsigned long long)((rows[i].first >> 32) & 0xFFF),
+                 (unsigned long long)((rows[i].first >> 44) & 0x3F), rows[i].second.draws / frames,
+                 rows[i].second.idx / frames);
+        census_.clear(); skip_noop_ = 0;
+        for (float& v : light_max_) v = 0;
+    }
     t_draw_ms_ = t_present_ms_ = t_swap_ms_ = t_ui_ms_ = 0;
     t_bindtex_ms_ = t_uniforms_ms_ = t_assemble_ms_ = 0;
     t_setup_ms_ = t_fbo_state_ms_ = t_texbind_ms_ = t_vupload_ms_ = t_gldraw_ms_ = 0;
