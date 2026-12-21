@@ -1549,6 +1549,9 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
                          tx.up_internal != 0;
             std::vector<uint16_t> rgb565(size_t(w) * h);
             bool opaque = true;
+            // PREP texto/logo (instrumentacao): alpha range decides whether the
+            // RGB565 path (alpha forced to 1) can black-box the text atlas
+            uint8_t amin = 255, amax = 0;
             for (uint32_t y = 0; y < h; y++) {
                 const uint8_t* src = rows + size_t(y) * row_pitch;
                 uint16_t* dst = &rgb565[size_t(h - 1 - y) * w];  // flip to GL row order
@@ -1556,8 +1559,13 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
                     const uint8_t* c = src + size_t(x) * 4;  // BGRA
                     dst[x] = uint16_t(((c[2] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[0] >> 3));
                     opaque &= c[3] == 255;
+                    amin = std::min(amin, c[3]);
+                    amax = std::max(amax, c[3]);
                 }
             }
+            if (l == 0 && f == 0)
+                LOG_FIRST(12, "gles2: tex alpha fmt %02X %ux%u amin %u amax %u opaque %d",
+                          d.format, d.width, d.height, amin, amax, int(opaque));
             if (opaque && !fi.depth) {
                 if (reuse && tx.up_internal == GL_RGB)
                     glTexSubImage2D(face, 0, 0, 0, GLsizei(w), GLsizei(h), GL_RGB,
@@ -1705,10 +1713,10 @@ void Gles2Backend::ApplySampler(const State& s, int i, const DrawTextures& stage
         if (min_filter == GL_NEAREST_MIPMAP_NEAREST) min_filter = GL_NEAREST;
     }
     GLenum mag_filter = lin(t[kTssMagFilter]) ? GL_LINEAR : GL_NEAREST;
-    // M5 full-28 diagnostic: logo/text sample half a texture rotated in U
-    // (ACK BLA) with REPEAT closing the wrap. Force clamp on guest textures:
-    // smear at the edge means the UV itself is offset, identical wrap means
-    // the uploaded data is rotated. Vulkan clamps WRAP for unit texcoords.
+    // M5 full-28 diagnostic kept for full-29: guest addr for logo/text is
+    // 3/3 (clamp) and force-clamp still showed ACK BLA with edge smear, so
+    // the UV offset is real and upstream of the sampler. Instrumentation
+    // (sample attribs, GLSL lines, tex alpha) names where it comes from.
     GLenum wrap_s = GL_CLAMP_TO_EDGE;
     GLenum wrap_t = GL_CLAMP_TO_EDGE;
     (void)npot;
@@ -1798,6 +1806,26 @@ void HarmonizeUniformArrays(std::string& vs, std::string& fs) {
     fs = std::regex_replace(fs, var_decl, "varying mediump $1 $2;");
 }
 
+// PREP texto/logo (instrumentacao): the UV path lives in the translated
+// shaders (varying names/precision, DC/VC indexing, texture() argument), and
+// none of it is in the log today. Dump only the lines that can move a
+// texcoord, once per program attempt (the menu has 3 programs).
+void LogShaderLines(uint64_t key, const char* stage, const std::string& src) {
+    int lines = 0;
+    size_t at = 0;
+    while (at < src.size() && lines < 90) {
+        size_t nl = src.find('\n', at);
+        std::string line = src.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        at = nl == std::string::npos ? src.size() : nl + 1;
+        if (line.find("varying") != std::string::npos || line.find("attribute") != std::string::npos ||
+            line.find("uniform") != std::string::npos || line.find("texture") != std::string::npos ||
+            line.find("DC[") != std::string::npos || line.find("VC[") != std::string::npos) {
+            LOGI("gles2: glsl %016llx %s: %s", (unsigned long long)key, stage, line.c_str());
+            lines++;
+        }
+    }
+}
+
 GlProgram* Gles2Backend::EnsureProgram(const State& s, const Assembled& a, DrawShaders& sh,
                                        const DrawTextures& stages) {
     uint64_t key = sh.vkey ^ (sh.pkey * kPixelKeySalt);
@@ -1808,6 +1836,8 @@ GlProgram* Gles2Backend::EnsureProgram(const State& s, const Assembled& a, DrawS
     PixelKey pk = MakePixelKey(s, stages.info);
     std::string fs = TranslateHlsl(PixelHlsl(pk), false);
     HarmonizeUniformArrays(vs, fs);
+    LogShaderLines(key, "vs", vs);
+    LogShaderLines(key, "fs", fs);
     LOGI("gles2: program attempt %016llx vs %zu fs %zu bytes DC %d/%d VC %d/%d",
          (unsigned long long)key, vs.size(), fs.size(), UniformArraySize(vs, "DC"),
          UniformArraySize(fs, "DC"), UniformArraySize(vs, "VC"), UniformArraySize(fs, "VC"));
@@ -1915,6 +1945,44 @@ GLenum GlTopology(const Assembled& a) {
     }
 }
 
+// PREP texto/logo (instrumentacao): raw attribute ranges of the sampled
+// frame. Position range vs UV range separates geometry, guest UV, attribute
+// format/offset and shader-transform causes in one log window: the logo
+// reads ACK BLA (U offset ~half a texture) and the credits sample sliced
+// glyphs, but no vertex data has ever been logged.
+void LogSampleAttribs(const Assembled& a) {
+    LOGI("gles2: sample attribs regs %04X vcount %u draw_count %u base_vertex %u topo %u strip %d "
+         "buffers %u expanded %d",
+         unsigned(a.regs), a.vertex_count, a.draw_count, a.base_vertex, unsigned(a.topology),
+         int(a.strip), a.buffer_count, int(!a.vertices.empty()));
+    for (int r = 0; r < 16; r++) {
+        if (!((a.regs >> r) & 1)) continue;
+        const VertexElement& e = a.elements[size_t(r)];
+        const VertexBuffer& vb = a.buffers[e.buffer];
+        bool floats = e.format == DXGI_FORMAT_R32G32_FLOAT ||
+                      e.format == DXGI_FORMAT_R32G32B32_FLOAT ||
+                      e.format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+        float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f}, first[2] = {0, 0};
+        uint32_t n = 0;
+        if (floats && vb.src && vb.stride && e.offset + 8 <= vb.bytes) {
+            n = std::min(a.vertex_count, uint32_t(vb.bytes / vb.stride));
+            for (uint32_t v = 0; v < n; v++) {
+                float xy[2];
+                std::memcpy(xy, vb.src + size_t(v) * vb.stride + e.offset, sizeof(xy));
+                if (!v) { first[0] = xy[0]; first[1] = xy[1]; }
+                for (int k = 0; k < 2; k++) {
+                    lo[k] = std::min(lo[k], xy[k]);
+                    hi[k] = std::max(hi[k], xy[k]);
+                }
+            }
+        }
+        LOGI("gles2: sample attr r%d fmt %u buf %u off %u stride %u bytes %u n %u "
+             "first %.4f,%.4f x %.4f..%.4f y %.4f..%.4f",
+             r, e.format, unsigned(e.buffer), unsigned(e.offset), vb.stride, vb.bytes, n,
+             first[0], first[1], lo[0], hi[0], lo[1], hi[1]);
+    }
+}
+
 void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
     ScopedMs draw_timer(&t_draw_ms_);
     if (!MakeCurrent()) return;
@@ -2016,13 +2084,17 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         TextureDesc td;
         bool has_td = s.textures[0] && Describe(s.textures[0], td);
         LOGI("gles2: sample draw prim %u count %u idx %u pretrans %d vp %d,%d %dx%d "
-             "blend %u %u/%u cull %X tex0 %s fmt %02X %ux%u lv %u lin %d addr %u/%u rt %08X",
+             "blend %u %u/%u cull %X tex0 %s fmt %02X %ux%u lv %u lin %d addr %u/%u rt %08X "
+             "texdata %08X rtstage %d filt %u/%u/%u prog %u translated %d",
              prim, count, a.index_count, int(a.pretransformed), int(s.viewport.x), int(s.viewport.y),
              int(s.viewport.w), int(s.viewport.h), SimpleState(s, kMBlendEnable), SimpleState(s, kMSrcBlend),
              SimpleState(s, kMDestBlend), s.rs[kRsCullMode], has_td ? "yes" : "no",
              has_td ? td.format : 0, has_td ? td.width : 0, has_td ? td.height : 0,
              has_td ? td.levels : 0, has_td ? int(td.linear) : 0, s.tss[0][kTssAddressU],
-             s.tss[0][kTssAddressV], rt ? rt->data : 0);
+             s.tss[0][kTssAddressV], rt ? rt->data : 0, has_td ? td.data : 0,
+             int(stages.rt[0]), s.tss[0][kTssMinFilter], s.tss[0][kTssMagFilter],
+             s.tss[0][kTssMipFilter], prog->prog, int(prog->translated));
+        LogSampleAttribs(a);
     }
     auto texbind_t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 4; i++) {
@@ -2496,9 +2568,18 @@ void Gles2Backend::MaybeDiag() {
 // the title runs at most one present ahead; there is no timeline to wait on, so wait for the
 // render thread's present counter (bounded, so a dead render thread cannot hang the title forever)
 void Gles2Backend::WaitGpuFrame(uint64_t n) {
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    auto t0 = std::chrono::steady_clock::now();
+    auto deadline = t0 + std::chrono::seconds(2);
     while (presents_done_.load() <= n && std::chrono::steady_clock::now() < deadline)
         std::this_thread::sleep_for(std::chrono::microseconds(200));
+    // adv: only long waits are news (the title pacing on the render thread)
+    double waited_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (waited_ms > 50.0)
+        __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                            "adv waitgpu n %llu done %llu waited_ms %.1f presents %llu",
+                            (unsigned long long)n, (unsigned long long)presents_done_.load(), waited_ms,
+                            (unsigned long long)presents_);
 }
 
 Gles2Backend* g_gles2 = nullptr;

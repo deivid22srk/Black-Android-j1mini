@@ -311,6 +311,11 @@ void InitUi() {
 }
 
 void Dispatch(const SDL_Event& e) {
+    // adv: did the tap even reach SDL's event loop on the main thread?
+    if (e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP)
+        __android_log_print(ANDROID_LOG_INFO, "BLACK", "adv sdl finger type %u x %.3f y %.3f id %lld",
+                            unsigned(e.type), double(e.tfinger.x), double(e.tfinger.y),
+                            (long long)e.tfinger.fingerID);
     switch (e.type) {
         case SDL_EVENT_QUIT:
         case SDL_EVENT_TERMINATING:

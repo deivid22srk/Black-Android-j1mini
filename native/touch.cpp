@@ -7,6 +7,7 @@
 #include "common/mouse_keyboard.h"
 
 #include <SDL3/SDL.h>
+#include <android/log.h>
 
 #include <algorithm>
 #include <array>
@@ -908,6 +909,13 @@ void FingerDown(SDL_FingerID id, float x, float y) {
     } else {
         f.role = Role::Look;
     }
+    // adv: which overlay control (if any) the finger actually hit, and in which mode
+    __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                        "adv touch down x %d y %d role %d button %s press %d menus %d editing %d",
+                        int(x), int(y), int(f.role),
+                        f.role == Role::Button ? kButtons[f.button].id : "-",
+                        f.role == Role::Button ? kButtons[f.button].press : -999, int(InMenus()),
+                        int(g_editing.load()));
     g_fingers.push_back(f);
     Recount();
 }
@@ -987,6 +995,8 @@ void FingerMove(SDL_FingerID id, float x, float y) {
 }
 
 void FingerUp(SDL_FingerID id) {
+    __android_log_print(ANDROID_LOG_INFO, "BLACK", "adv touch up fingers %zu menus %d", g_fingers.size(),
+                        int(InMenus()));
     for (const Finger& f : g_fingers) {
         if (f.id != id || f.role != Role::Cursor) continue;
         if (f.menu == MenuTouch::Undecided) {
@@ -1088,7 +1098,13 @@ bool OnEvent(const SDL_Event& e) {
                 // the settings panel takes the touches, but for the button that closes it
                 if (app::MenuOpen() && !g_editing) {
                     size_t b = HitButton(x, y);
-                    if (b == kButtonCount || kButtons[b].press != kPanel) return false;
+                    if (b == kButtonCount || kButtons[b].press != kPanel) {
+                        // adv: the settings panel is open and swallows this tap before FingerDown
+                        __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                                            "adv touch swallowed by settings panel x %d y %d hit %s", int(x),
+                                            int(y), b < kButtonCount ? kButtons[b].id : "-");
+                        return false;
+                    }
                 }
                 FingerDown(e.tfinger.fingerID, x, y);
                 return true;
@@ -1117,6 +1133,19 @@ void Apply(int port, input::Pad& pad) {
         used = true;
         if (p < kBit) pad.analog[p] = 0xFF;
         else pad.buttons |= uint16_t(1u << (p - kBit));
+    }
+    {
+        // adv: the pressed-button mask Apply hands to port 0, logged on change only
+        static uint32_t last_mask = 0xFFFFFFFFu;
+        uint32_t mask = 0;
+        for (size_t i = 0; i < kButtonCount; i++)
+            if (g_pressed[i]) mask |= 1u << i;
+        if (mask != last_mask) {
+            last_mask = mask;
+            __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                                "adv touch apply mask %08X analogA %u buttons %04X menus %d", mask,
+                                unsigned(pad.analog[0]), unsigned(pad.buttons), int(InMenus()));
+        }
     }
     if (NowMs() < g_back_until) {
         used = true;

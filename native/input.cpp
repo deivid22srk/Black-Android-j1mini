@@ -3,6 +3,7 @@
 #include "core/input.h"
 
 #include <jni.h>
+#include <android/log.h>
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,7 @@
 #include <SDL3/SDL.h>
 
 #include "app/app.h"
+#include "common/menu.h"
 #include "common/options.h"
 #include "core/log.h"
 #include "host.h"
@@ -217,6 +219,22 @@ Pad Poll(int port) {
     if (p.buttons || analog || pushed(p.lx) || pushed(p.ly) || pushed(p.rx) || pushed(p.ry)) touch::PadUsed();
     touch::Apply(port, p);
     if (app::kGame.pad) app::kGame.pad(port, p);
+    if (port == 0) {
+        // adv: the pad exactly as the guest's Poll caller receives it (after touch and
+        // game::Pad, which zeroes it while the settings panel is open); change + heartbeat
+        static uint64_t polls = 0;
+        static uint32_t last_state = 0xFFFFFFFFu;
+        uint32_t state = uint32_t(p.buttons) | (uint32_t(p.analog[0]) << 16) | (uint32_t(p.analog[1]) << 24);
+        ++polls;
+        if (state != last_state || polls % 300 == 0) {
+            last_state = state;
+            __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                                "adv poll0 n %llu connected %d buttons %04X A %u B %u start %d panel_open %d",
+                                (unsigned long long)polls, int(p.connected), unsigned(p.buttons),
+                                unsigned(p.analog[0]), unsigned(p.analog[1]),
+                                int((p.buttons & 0x10) != 0), int(app::MenuOpen()));
+        }
+    }
     return p;
 }
 

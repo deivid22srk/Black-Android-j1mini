@@ -4,9 +4,11 @@
 // The cursor steps the focus to the button under it, a click confirms, the wheel steps up and down. In a row of
 // options a click picks the value or arrow under it, the left button held on a slider drags it.
 #include <strings.h>
+#include <android/log.h>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <string>
 
 #include "common/mouse_keyboard.h"
 #include "common/options.h"
@@ -407,9 +409,36 @@ void Menu(X86Context& ctx, uint32_t ui) {
     bool pointer = menu && !game::OptionsCapturing() && input::Cursor(p.x, p.y, p.down);
     p.click = p.down && !held;
     held = p.down;
+    {
+        // adv: which Flash page the guest is on and whether it takes input / waits for Start
+        static std::string last_page;
+        static uint32_t last_state = 0xFFFFFFFFu;
+        uint32_t state = (menu ? 1u : 0u) | (R32(ui + kWaitsForStart) ? 2u : 0u) |
+                         ((R32(ui + kMenuInput) & 0x3Fu) << 2) |
+                         (uint32_t(G<uint8_t>(ui + kInputOn)) << 8) |
+                         (uint32_t(G<uint8_t>(ui + kInputHeldOff)) << 9) |
+                         (uint32_t(G<uint8_t>(ui + kUiReady)) << 10) |
+                         (uint32_t(G<uint8_t>(ui + kPageReady)) << 11) | (pointer ? 1u << 16 : 0u);
+        if (state != last_state || last_page != name || p.click) {
+            last_state = state;
+            last_page = name;
+            __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                                "adv menu page %.32s menu %d waits_start %u menu_input %u input_on %u "
+                                "held_off %u ui_ready %u page_ready %u leaving %u pointer %d click %d down %d",
+                                name, int(menu), unsigned(R32(ui + kWaitsForStart)),
+                                unsigned(R32(ui + kMenuInput)), unsigned(G<uint8_t>(ui + kInputOn)),
+                                unsigned(G<uint8_t>(ui + kInputHeldOff)),
+                                unsigned(G<uint8_t>(ui + kUiReady)),
+                                unsigned(G<uint8_t>(ui + kPageReady)), unsigned(R32(ui + kPageLeaving)),
+                                int(pointer), int(p.click), int(p.down));
+        }
+    }
     // waiting for a player's Start the game takes the pad that pressed: a click presses A on it
     if (pointer && R32(ui + kWaitsForStart)) {
-        if (p.click) input::TapConfirm();
+        if (p.click) {
+            __android_log_print(ANDROID_LOG_INFO, "BLACK", "adv menu tapconfirm (cursor click while waits_start)");
+            input::TapConfirm();
+        }
         g_aim = {};
         return;
     }

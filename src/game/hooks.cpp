@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <thread>
+#include <android/log.h>
 
 #include "app/app.h"
 #include "common/mouse_keyboard.h"
@@ -48,6 +49,11 @@ void VerticalBlank(X86Context& ctx) {
         std::this_thread::sleep_until(next);
         uint32_t count = R32(kDevice + XDK_CDevice_VBlankCount) + 1;
         W32(kDevice + XDK_CDevice_VBlankCount, count);
+        // adv: the 60 Hz vblank thread is alive (one line per ~10 s of vblanks)
+        if (count % 600 == 0)
+            __android_log_print(ANDROID_LOG_INFO, "BLACK", "adv vblank count %u callback %08X swap_count %u",
+                                unsigned(count), unsigned(R32(kDevice + XDK_CDevice_VBlankCallback)),
+                                unsigned(R32(kDevice + XDK_CDevice_SwapCount)));
         ObjectRef event = FromPointer(kDevice + XDK_CDevice_VBlankEvent);
         SetEvent(*event);
         if (uint32_t callback = R32(kDevice + XDK_CDevice_VBlankCallback)) {
@@ -158,6 +164,15 @@ void MenuTick(X86Context& ctx, uint8_t*) {
     last = now;
     ctx.eax = uint32_t(carry);
     carry -= float(ctx.eax);
+    {
+        // adv: Flash menu time per call (capped at the game frame time) and call cadence
+        static uint64_t calls = 0;
+        if (++calls % 300 == 0)
+            __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                                "adv menutick calls %llu ms %u carry %.2f frame_time %.4f",
+                                (unsigned long long)calls, unsigned(ctx.eax), double(carry),
+                                double(G<float>(kGameFrameTime)));
+    }
 }
 
 // what a step made once a frame at 30 becomes over the real frame: factor to the power of this
@@ -740,7 +755,24 @@ void SkipVideo(X86Context&, uint8_t*) {
     uint32_t film = R32(game_object + kCurrentFilm);
     uint32_t state = R32(player + kFilmState);
     bool background = film < kFilms && G<uint8_t>(kFilmTable + film * kFilmEntry + kFilmBehindMenu);
-    if (pressed) LOGI("film %u: press in state %X, flags %X", film, state, R32(player + kFilmFlags));
+    {
+        // adv: film identity/state on change, on a press, and as a heartbeat. A background
+        // film (behind the PressStart menu) ignores presses here by design (return below).
+        static uint64_t calls = 0;
+        static uint32_t last_film_state = 0xFFFFFFFFu;
+        ++calls;
+        uint32_t film_state = film | (state << 8) | (background ? 1u << 24 : 0u);
+        if (pressed || film_state != last_film_state || calls % 300 == 0) {
+            last_film_state = film_state;
+            std::string film_name = ReadCString(player + kFilmName, 8);
+            __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                                "adv film calls %llu film %u name %.8s state %u flags %08X background %d "
+                                "pressed %d stop %u",
+                                (unsigned long long)calls, unsigned(film), film_name.c_str(),
+                                unsigned(state), unsigned(R32(player + kFilmFlags)), int(background),
+                                int(pressed), unsigned(G<uint8_t>(player + kFilmStop)));
+        }
+    }
     // a film keeps the frame time of its start: its frame length, and its clock's step
     if (uint32_t movie = R32(player); movie && state >= 4 && state <= kFilmPlaying) {
         G<float>(movie + kMovieFrameLength) = G<float>(kGameFrameTime);

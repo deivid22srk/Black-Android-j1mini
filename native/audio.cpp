@@ -1,5 +1,6 @@
 // mixer output through an SDL audio stream (AAudio underneath): the 5.1 mix folded to the stereo pair Android plays
 #include <SDL3/SDL.h>
+#include <android/log.h>
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +44,19 @@ void SDLCALL Feed(void* user, SDL_AudioStream* stream, int additional, int) {
     auto& p = *static_cast<Pump*>(user);
     constexpr int kFrameBytes = 2 * sizeof(float);
     size_t want = size_t(std::max(additional, 0) / kFrameBytes) * 2;
+    {
+        // adv: is the AAudio callback actually being fed, and how much does it ask for?
+        static uint64_t calls = 0, frames_total = 0;
+        static int max_additional = 0;
+        ++calls;
+        frames_total += want / 2;
+        if (additional > max_additional) max_additional = additional;
+        if (calls % 500 == 0)
+            __android_log_print(ANDROID_LOG_INFO, "BLACK",
+                                "adv audio feed calls %llu additional %d max %d frames_total %llu queued_before %zu",
+                                (unsigned long long)calls, additional, max_additional,
+                                (unsigned long long)frames_total, p.out.size());
+    }
     while (p.out.size() < want) {
         p.render(p.mix.data(), kBlock);
         Fold(p.mix.data(), kBlock, g_mode == kOutputMono, p.out);
