@@ -1212,6 +1212,11 @@ private:
     uint32_t front_data_ = 0;
     uint64_t skip_noop_ = 0;
     float light_max_[8] = {};
+    // full-38: census showed the whole scene drawn twice per present, identical
+    // counts/indices to both 640x480 RTs. Skip the second identical draw when
+    // it targets a different RT in the same present interval.
+    std::unordered_map<uint64_t, uint32_t> seen_draws_;
+    uint64_t skip_dup_ = 0;
     uint64_t vbytes_ = 0, ibytes_ = 0;
     uint64_t tex_uploads_ = 0, tex_upload_bytes_ = 0, target_uploads_ = 0;
     void BindFboRaw(GLuint fbo) {
@@ -2275,6 +2280,23 @@ void Gles2Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         Census& ce = census_[ck];
         ce.draws++; ce.idx += a.index_count ? a.index_count : a.draw_count;
     }
+    {
+        uint64_t sig = Hash(s.vsc.data(), sizeof(s.vsc));
+        sig = Hash(&prog->prog, sizeof(prog->prog), sig);
+        uint32_t dcnt[3] = {prim, count, a.index_count};
+        sig = Hash(dcnt, sizeof(dcnt), sig);
+        for (uint32_t i = 0; i < a.buffer_count; i++) {
+            sig = Hash(&a.buffers[i].src, sizeof(a.buffers[i].src), sig);
+            sig = Hash(&a.buffers[i].bytes, sizeof(a.buffers[i].bytes), sig);
+        }
+        uint32_t rtdata = rt ? rt->data : 0;
+        auto it = seen_draws_.find(sig);
+        if (it != seen_draws_.end() && it->second != rtdata && rtdata) {
+            skip_dup_++;
+            return;
+        }
+        if (it == seen_draws_.end()) seen_draws_[sig] = rtdata;
+    }
     GuestExtent size;
     SurfaceSize(rt ? s.rt : s.zs, size.w, size.h);
     DrawConstants c{};
@@ -2805,6 +2827,7 @@ void Gles2Backend::Present(const Surface& front) {
     if (!MakeCurrent()) return;
     if (presents_ == 0) LOGI("gles2: first Present, foreground %d", int(host::Foreground()));
     front_data_ = front.data;
+    seen_draws_.clear();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (ramp_dirty_) UploadGammaRamp();
@@ -2933,8 +2956,8 @@ void Gles2Backend::MaybeDiag() {
         std::vector<std::pair<uint64_t, Census>> rows(census_.begin(), census_.end());
         std::sort(rows.begin(), rows.end(),
                   [](auto& a, auto& b) { return a.second.idx > b.second.idx; });
-        LOGI("gles2: census front %08X noop_skip %llu lightmax amb %.3f,%.3f,%.3f mat %.3f,%.3f,%.3f",
-             front_data_, (unsigned long long)skip_noop_, light_max_[0], light_max_[1],
+        LOGI("gles2: census front %08X dup_skip %llu lightmax amb %.3f,%.3f,%.3f mat %.3f,%.3f,%.3f",
+             front_data_, (unsigned long long)skip_dup_, light_max_[0], light_max_[1],
              light_max_[2], light_max_[4], light_max_[5], light_max_[6]);
         for (size_t i = 0; i < rows.size() && i < 14; i++)
             LOGI("gles2: census rt %08X gw~%llu prog %llu flags %llX draws %.1f/f idx %.0f/f",
@@ -2942,7 +2965,7 @@ void Gles2Backend::MaybeDiag() {
                  (unsigned long long)((rows[i].first >> 32) & 0xFFF),
                  (unsigned long long)((rows[i].first >> 44) & 0x3F), rows[i].second.draws / frames,
                  rows[i].second.idx / frames);
-        census_.clear(); skip_noop_ = 0;
+        census_.clear(); skip_noop_ = 0; skip_dup_ = 0;
         for (float& v : light_max_) v = 0;
     }
     t_draw_ms_ = t_present_ms_ = t_swap_ms_ = t_ui_ms_ = 0;
