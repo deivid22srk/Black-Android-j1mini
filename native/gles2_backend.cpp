@@ -1534,11 +1534,16 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
                 rows = scaled.data();
                 row_pitch = w * 4;
             }
-            // BGRA -> RGB565/RGBA with the row flip restored (full-20: logo legible
-            // but upside down without it — the SDK shader's v convention expects GL
-            // row order, bottom-up, unlike the Vulkan upload). Present/readback
-            // flips are separate: they compensate the FBO row order, so this is
-            // not a double flip. NPOT levels keep clamp/no-mip at sampler time.
+            // BGRA -> RGB565/RGBA, rows in guest order, NO flip (full-32): the
+            // full-20 row flip plus the Present blit flip made single-quad draws
+            // look upright but inverted the whole frame (logo guest y71..199
+            // rendered at screen bottom, credits at top) and swapped the two
+            // V-halves of the logo texture (left quad v0.5..1 sampled the ACK
+            // half: "ACK BLA") and the glyph rows of the text atlas. Guest UV
+            // v=0 is the first row in memory (D3D convention, as in the Vulkan
+            // upload, which never flipped); GL v=0 is the first uploaded row,
+            // so uploading in guest order is the identity mapping. Present
+            // now blits without flip_y to match. NPOT clamp/no-mip as before.
             // M5 full-26: one pass straight to 565 (was BGRA->RGBA then RGBA->565,
             // two full-image loops on the per-frame 320x240 re-upload), and a
             // same-shape re-upload goes through glTexSubImage2D: glTexImage2D
@@ -1554,7 +1559,7 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
             uint8_t amin = 255, amax = 0;
             for (uint32_t y = 0; y < h; y++) {
                 const uint8_t* src = rows + size_t(y) * row_pitch;
-                uint16_t* dst = &rgb565[size_t(h - 1 - y) * w];  // flip to GL row order
+                uint16_t* dst = &rgb565[size_t(y) * w];  // guest row order, no flip (full-32)
                 for (uint32_t x = 0; x < w; x++) {
                     const uint8_t* c = src + size_t(x) * 4;  // BGRA
                     dst[x] = uint16_t(((c[2] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[0] >> 3));
@@ -1614,7 +1619,7 @@ void Gles2Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
                 for (uint32_t y = 0; y < h; y++)
                     for (uint32_t x = 0; x < w; x++) {
                         const uint8_t* c = rows + size_t(y) * row_pitch + size_t(x) * 4;
-                        uint8_t* o = &rgba[(size_t(h - 1 - y) * w + x) * 4];
+                        uint8_t* o = &rgba[(size_t(y) * w + x) * 4];  // guest row order, no flip (full-32)
                         o[0] = c[2]; o[1] = c[1]; o[2] = c[0]; o[3] = c[3];
                     }
                 if (reuse && tx.up_internal == GL_RGBA)
@@ -2515,8 +2520,13 @@ void Gles2Backend::Present(const Surface& front) {
             }
             float aspect = game::Aspect();
             float vw = std::min(float(w), float(h) * aspect), vh = vw / aspect;
+            // full-32: no flip_y. The FBO texture's v=1 is the guest top
+            // (VS q.y = 1 - 2y/H puts guest top at NDC +y), and Blit's
+            // flip_y=true put v=0 at screen top: the whole frame was upside
+            // down (logo at screen bottom, credits at top), masked by the
+            // texture-upload row flip keeping glyphs upright within quads.
             Blit(t->tex, t->w, t->h, int32_t((w - vw) / 2), int32_t((h - vh) / 2), int32_t(vw), int32_t(vh),
-                 gamma_, false, true);
+                 gamma_, false, false);
         }
         if (diag_readback_due_) {
             diag_readback_due_ = false;
